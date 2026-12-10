@@ -11,7 +11,7 @@ A lightweight sandboxing tool for enforcing filesystem and network restrictions 
 ## Installation
 
 ```bash
-npm install -g @anthropic-ai/sandbox-runtime
+npm install -g @brglng/sandbox-runtime
 ```
 
 ## Basic Usage
@@ -220,7 +220,7 @@ child.on('exit', async code => {
 When multiple agents or sessions run in one process, create one manager per session:
 
 ```typescript
-import { createSandboxManager } from '@carderne/sandbox-runtime'
+import { createSandboxManager } from '@brglng/sandbox-runtime'
 
 const sandbox = createSandboxManager()
 await sandbox.initialize(config)
