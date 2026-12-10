@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  workflow_dispatch:
   release:
     types: [published]
 
@@ -120,7 +121,7 @@ jobs:
           Pop-Location
 
   publish:
-    name: Publish to npm
+    name: Verify package and optionally publish to npm
     needs: [build-seccomp, build-srt-win, verify-package]
     runs-on: ubuntu-latest
     environment: npm
@@ -130,6 +131,7 @@ jobs:
           fetch-depth: 0
 
       - name: Verify release tag is on main
+        if: github.event_name == 'release'
         run: |
           git fetch origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
@@ -138,6 +140,7 @@ jobs:
           fi
 
       - name: Verify tag matches package.json version
+        if: github.event_name == 'release'
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           PKG_VERSION=$(node -p "require('./package.json').version")
@@ -197,7 +200,15 @@ jobs:
           fi
           echo "PKG=$PKG" >> "$GITHUB_ENV"
 
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: verified-npm-package
+          path: ${{ env.PKG }}
+          if-no-files-found: error
+
       - name: Publish to npm
+        if: github.event_name == 'release'
         # Publish the exact tarball verified above. Publishing a
         # tarball (vs the directory) skips prepublishOnly, so no
         # rebuild happens between verify and publish.
