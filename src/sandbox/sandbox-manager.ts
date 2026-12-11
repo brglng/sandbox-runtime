@@ -94,6 +94,20 @@ interface HostNetworkManagerContext {
   linuxBridge: LinuxNetworkBridgeContext | undefined
 }
 
+function validateScopedSocksProxyPorts(
+  network: SandboxRuntimeConfig['network'],
+): void {
+  if (
+    network.filterUnauthenticatedSocksDestination !== undefined &&
+    (network.httpProxyPort !== undefined ||
+      network.socksProxyPort !== undefined)
+  ) {
+    throw new Error(
+      'filterUnauthenticatedSocksDestination requires the built-in SOCKS listener and cannot be used with external HTTP or SOCKS proxy ports',
+    )
+  }
+}
+
 const cleanupHandlers = new Map<() => Promise<void>, () => Promise<void>>()
 
 function cleanupManagers(): void {
@@ -437,6 +451,8 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         !scopedSocksAuth && config?.network.allowUnauthenticatedSocksProxy
           ? undefined
           : proxyAuthToken,
+      // Each update replaces the config object, even if the rules are equal.
+      getConfigRevision: scopedSocksAuth ? () => config : undefined,
       filterUnauthenticatedDestination: scopedSocksAuth
         ? (host, port) =>
             config?.network.filterUnauthenticatedSocksDestination?.(
@@ -486,21 +502,13 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         'Independent sandbox managers are supported on macOS and Linux only. Use SandboxManager on Windows.',
       )
     }
+    validateScopedSocksProxyPorts(runtimeConfig.network)
     if (resetPromise) await resetPromise
 
     // Return if already initializing
     if (initializationPromise) {
       await initializationPromise
       return
-    }
-
-    if (
-      runtimeConfig.network.filterUnauthenticatedSocksDestination &&
-      runtimeConfig.network.socksProxyPort !== undefined
-    ) {
-      throw new Error(
-        'filterUnauthenticatedSocksDestination requires the built-in SOCKS listener',
-      )
     }
 
     if (
@@ -1689,11 +1697,10 @@ function createManager(legacySingleton: boolean): ISandboxManager {
    * @param newConfig - The new configuration to use
    */
   function updateConfig(newConfig: SandboxRuntimeConfig): void {
+    validateScopedSocksProxyPorts(newConfig.network)
     if (
       Boolean(config?.network.filterUnauthenticatedSocksDestination) !==
-        Boolean(newConfig.network.filterUnauthenticatedSocksDestination) ||
-      (newConfig.network.filterUnauthenticatedSocksDestination &&
-        newConfig.network.socksProxyPort !== undefined)
+      Boolean(newConfig.network.filterUnauthenticatedSocksDestination)
     ) {
       throw new Error(
         'Changing the scoped SOCKS authentication mode requires resetting the built-in SOCKS listener',

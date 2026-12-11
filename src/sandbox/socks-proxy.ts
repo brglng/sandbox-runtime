@@ -31,6 +31,8 @@ export interface SocksProxyServerOptions {
     host: string,
     port: number,
   ) => boolean | Promise<boolean>
+
+  getConfigRevision?: () => object | undefined
 }
 
 export interface SocksProxyWrapper {
@@ -67,12 +69,14 @@ export function createSocksProxyServer(
     })
   }
 
+  const { getConfigRevision } = options
   const validateDestination =
     (
       checkUnauthenticated: boolean,
     ): NonNullable<Socks5Server['rulesetValidator']> =>
-    async conn => {
+    async (conn, accept) => {
       try {
+        const revision = getConfigRevision?.()
         const hostname = conn.destAddress
         const port = conn.destPort
 
@@ -97,6 +101,8 @@ export function createSocksProxyServer(
           return false
         }
 
+        if (getConfigRevision?.() !== revision) return false
+
         logForDebugging(`Connection request to ${hostname}:${port}`)
 
         const allowed = await options.filter(port, hostname)
@@ -108,8 +114,10 @@ export function createSocksProxyServer(
           return false
         }
 
-        // Ordinary authorization can await an operator prompt. Recheck the
-        // unauthenticated policy in case it was changed during that wait.
+        if (getConfigRevision?.() !== revision) return false
+
+        // Scoped policy can also change independently of the runtime config.
+        // Recheck it after ordinary authorization (which can await a prompt).
         if (
           checkUnauthenticated &&
           options.filterUnauthenticatedDestination &&
@@ -119,7 +127,12 @@ export function createSocksProxyServer(
           return false
         }
 
+        if (getConfigRevision?.() !== revision) return false
+
         logForDebugging(`Connection allowed to ${hostname}:${port}`)
+        // The library awaits returned booleans. Accept synchronously with the
+        // final revision check so no update can intervene before dialing.
+        if (getConfigRevision) accept()
         return true
       } catch (error) {
         logForDebugging(`Error validating connection: ${error}`, {

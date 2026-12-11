@@ -52,6 +52,7 @@ test('built-in SOCKS no-auth is destination-scoped and still uses ordinary autho
   const network = {
     allowedDomains: [],
     deniedDomains: [],
+    allowUnauthenticatedSocksProxy: true,
     filterUnauthenticatedSocksDestination: (host: string) => {
       scoped.push(host)
       return (
@@ -144,17 +145,109 @@ test('built-in SOCKS no-auth is destination-scoped and still uses ordinary autho
   }
 })
 
-test('scoped SOCKS configuration requires the built-in SOCKS listener', async () => {
-  const manager = createSandboxManager()
-  await expect(
-    manager.initialize({
+for (const proxyPort of ['httpProxyPort', 'socksProxyPort'] as const) {
+  test(`scoped SOCKS rejects ${proxyPort} at initialization and update`, async () => {
+    const manager = createSandboxManager()
+    const config = {
       network: {
         allowedDomains: [],
         deniedDomains: [],
-        socksProxyPort: 1080,
         filterUnauthenticatedSocksDestination: () => true,
       },
       filesystem,
-    }),
-  ).rejects.toThrow('requires the built-in SOCKS listener')
-})
+    }
+    const external = {
+      ...config,
+      network: { ...config.network, [proxyPort]: 1080 },
+    }
+    const error = 'cannot be used with external HTTP or SOCKS proxy ports'
+    try {
+      await expect(manager.initialize(external)).rejects.toThrow(error)
+      expect(manager.getConfig()).toBeUndefined()
+
+      await manager.initialize(config)
+      await expect(manager.initialize(external)).rejects.toThrow(error)
+      expect(() => manager.updateConfig(external)).toThrow(error)
+      expect(manager.getConfig()).toBe(config)
+      expect(manager.getProxyAuthToken()).toBeDefined()
+    } finally {
+      await manager.reset()
+    }
+  })
+}
+
+for (const phase of [
+  'initial scope check',
+  'ordinary authorization',
+  'scope recheck',
+]) {
+  test(`scoped SOCKS rejects a pending connection when config changes during ${phase}`, async () => {
+    const manager = createSandboxManager()
+    let accepted = 0
+    const upstream = createServer(socket => {
+      accepted++
+      socket.end()
+    })
+    let authorizationStarted!: () => void
+    const started = new Promise<void>(resolve => {
+      authorizationStarted = resolve
+    })
+    let finishAuthorization!: (allowed: boolean) => void
+    const pending = new Promise<boolean>(resolve => {
+      finishAuthorization = resolve
+    })
+    const pauseAuthorization = () => {
+      authorizationStarted()
+      return pending
+    }
+    let scopeChecks = 0
+    const config = {
+      network: {
+        allowedDomains: [],
+        deniedDomains: [],
+        parentProxy: { noProxy: '127.0.0.1' },
+        filterUnauthenticatedSocksDestination: () => {
+          scopeChecks++
+          if (
+            (phase === 'initial scope check' && scopeChecks === 1) ||
+            (phase === 'scope recheck' && scopeChecks === 2)
+          ) {
+            return pauseAuthorization()
+          }
+          return true
+        },
+      },
+      filesystem,
+    }
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve))
+    try {
+      const address = upstream.address()
+      if (!address || typeof address === 'string')
+        throw new Error('No fixture port')
+      await manager.initialize(config, async () =>
+        phase === 'ordinary authorization' ? pauseAuthorization() : true,
+      )
+      const reply = exchange(
+        manager.getSocksProxyPort()!,
+        [Buffer.from([5, 1, 0]), request('127.0.0.1', address.port)],
+        12,
+      )
+      await Promise.race([
+        started,
+        reply.then(() => {
+          throw new Error('SOCKS replied before authorization started')
+        }),
+      ])
+      manager.updateConfig(config)
+      finishAuthorization(true)
+      expect((await reply).subarray(0, 4)).toEqual(Buffer.from([5, 0, 5, 2]))
+      expect(accepted).toBe(0)
+    } finally {
+      finishAuthorization(false)
+      await manager.reset()
+      await new Promise<void>((resolve, reject) =>
+        upstream.close(error => (error ? reject(error) : resolve())),
+      )
+    }
+  })
+}
