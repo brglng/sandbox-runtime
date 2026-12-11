@@ -315,6 +315,7 @@ Uses an **allow-only pattern** - all network access is denied by default.
 - `network.allowedDomains` - Array of allowed domains (supports wildcards like `*.example.com`). Empty array = no network access.
 - `network.deniedDomains` - Array of denied domains (checked first, takes precedence over allowedDomains)
 - `network.allowLocalBinding` - Allow binding to local ports (boolean, default: false)
+- `network.filterUnauthenticatedSocksDestination` - Library-only callback `(host, port) => boolean | Promise<boolean>` for destination-scoped no-auth access on the built-in SOCKS5 listener. It is independent of ordinary network authorization. Authenticated SOCKS and HTTP are unchanged. Reset the manager to add or remove the callback mode; update an existing callback with `updateConfig`.
 - `network.allowUnauthenticatedSocksProxy` - Disable authentication for the local SOCKS proxy (boolean, default: false). This enables Git-over-SSH with the built-in macOS `nc`, which cannot send SOCKS5 credentials. Domain filtering still applies, but any local process that discovers the proxy port can use it while the sandbox is running.
 
 **TLS termination** (`network.tlsTerminate`, experimental): when set, HTTPS CONNECTs are terminated in-process so SRT can see (and filter, via `network.filterRequest`) the decrypted requests. The sandboxed process is pointed at a trust bundle containing the MITM CA (`caCertPath`/`caKeyPath`, or an ephemeral CA if omitted) plus the host's regular roots, so proxy-minted certificates and real upstream certificates both verify.
@@ -341,12 +342,13 @@ Uses an **allow-only pattern** - all network access is denied by default.
 
 | Setting                        | macOS                     | Linux                                    |
 | ------------------------------ | ------------------------- | ---------------------------------------- |
-| `allowUnixSockets: string[]`   | Allowlist of socket paths | _Ignored_ (seccomp can't filter by path) |
+| `allowUnixSockets: string[]`   | Allowlist of socket subtrees | _Ignored_ (seccomp can't filter by path) |
+| `allowUnixSocketPaths: string[]` | Allowlist of exact absolute socket paths | Rejected |
 | `allowAllUnixSockets: boolean` | Allow all sockets         | Disable seccomp blocking                 |
 
 Unix sockets are **blocked by default** on both platforms.
 
-- **macOS**: Use `allowUnixSockets` to allow specific paths (e.g., `["/var/run/docker.sock"]`), or `allowAllUnixSockets: true` to allow all.
+- **macOS**: Use `allowUnixSocketPaths` to allow exact endpoints, `allowUnixSockets` to allow subtrees, or `allowAllUnixSockets: true` to allow all.
 - **Linux**: Blocking uses seccomp filters (x64/arm64 only). If seccomp isn't available, sockets are unrestricted and a warning is shown. Use `allowAllUnixSockets: true` to explicitly disable blocking.
 
 #### Filesystem Configuration

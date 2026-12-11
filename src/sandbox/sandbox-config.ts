@@ -557,6 +557,10 @@ export const NetworkConfigSchema = z.object({
     .describe(
       'macOS only: Unix socket paths to allow. Ignored on Linux (seccomp cannot filter by path).',
     ),
+  allowUnixSocketPaths: z
+    .array(z.string().startsWith('/'))
+    .optional()
+    .describe('macOS only: exact absolute Unix socket paths (not subtrees).'),
   allowAllUnixSockets: z
     .boolean()
     .optional()
@@ -607,6 +611,15 @@ export const NetworkConfigSchema = z.object({
     .optional()
     .describe(
       'Allow unauthenticated access to the local SOCKS proxy. This enables Git-over-SSH with the built-in macOS nc, but lets other local processes use the proxy while it is running.',
+    ),
+  filterUnauthenticatedSocksDestination: z
+    .custom<(host: string, port: number) => boolean | Promise<boolean>>(
+      value => typeof value === 'function',
+      { message: 'filterUnauthenticatedSocksDestination must be a function' },
+    )
+    .optional()
+    .describe(
+      'Additional destination authorization for clients using the no-authentication method on the built-in SOCKS5 listener. Ordinary network authorization still applies.',
     ),
   mitmProxy: MitmProxyConfigSchema.optional().describe(
     'Optional MITM proxy configuration. Routes matching domains through an upstream proxy via Unix socket while SRT still handles allow/deny filtering.',

@@ -1,5 +1,5 @@
 import type { Socket } from 'net'
-import { createServer } from '@pondwader/socks5-server'
+import { createServer, type Socks5Server } from '@pondwader/socks5-server'
 import { logForDebugging } from '../utils/debug.js'
 import type { ResolvedParentProxy } from './parent-proxy.js'
 import {
@@ -26,6 +26,11 @@ export interface SocksProxyServerOptions {
    * user "srt" with this token as the password.
    */
   proxyAuthToken?: string
+
+  filterUnauthenticatedDestination?: (
+    host: string,
+    port: number,
+  ) => boolean | Promise<boolean>
 }
 
 export interface SocksProxyWrapper {
@@ -46,6 +51,10 @@ export function createSocksProxyServer(
   options: SocksProxyServerOptions,
 ): SocksProxyWrapper {
   const socksServer = createServer()
+  const noAuthServer =
+    options.proxyAuthToken && options.filterUnauthenticatedDestination
+      ? createServer()
+      : undefined
 
   if (options.proxyAuthToken) {
     socksServer.setAuthHandler((conn, accept, deny) => {
@@ -58,48 +67,75 @@ export function createSocksProxyServer(
     })
   }
 
-  socksServer.setRulesetValidator(async conn => {
-    try {
-      const hostname = conn.destAddress
-      const port = conn.destPort
+  const validateDestination =
+    (
+      checkUnauthenticated: boolean,
+    ): NonNullable<Socks5Server['rulesetValidator']> =>
+    async conn => {
+      try {
+        const hostname = conn.destAddress
+        const port = conn.destPort
 
-      // SOCKS5 DOMAINNAME is a raw length-prefixed byte string with zero
-      // validation from the protocol or the library. Reject control chars
-      // (null bytes, CRLF) here so they never reach the allowlist matcher,
-      // where string suffix matching would be trivially fooled.
-      if (!isValidHost(hostname)) {
-        logForDebugging(
-          `Rejecting malformed SOCKS host: ${JSON.stringify(hostname)}`,
-          { level: 'error' },
-        )
-        return false
-      }
+        // SOCKS5 DOMAINNAME is a raw length-prefixed byte string with zero
+        // validation from the protocol or the library. Reject control chars
+        // (null bytes, CRLF) here so they never reach the allowlist matcher,
+        // where string suffix matching would be trivially fooled.
+        if (!isValidHost(hostname)) {
+          logForDebugging(
+            `Rejecting malformed SOCKS host: ${JSON.stringify(hostname)}`,
+            { level: 'error' },
+          )
+          return false
+        }
 
-      logForDebugging(`Connection request to ${hostname}:${port}`)
+        if (
+          checkUnauthenticated &&
+          options.filterUnauthenticatedDestination &&
+          (await options.filterUnauthenticatedDestination(hostname, port)) !==
+            true
+        ) {
+          return false
+        }
 
-      const allowed = await options.filter(port, hostname)
+        logForDebugging(`Connection request to ${hostname}:${port}`)
 
-      if (!allowed) {
-        logForDebugging(`Connection blocked to ${hostname}:${port}`, {
+        const allowed = await options.filter(port, hostname)
+
+        if (!allowed) {
+          logForDebugging(`Connection blocked to ${hostname}:${port}`, {
+            level: 'error',
+          })
+          return false
+        }
+
+        // Ordinary authorization can await an operator prompt. Recheck the
+        // unauthenticated policy in case it was changed during that wait.
+        if (
+          checkUnauthenticated &&
+          options.filterUnauthenticatedDestination &&
+          (await options.filterUnauthenticatedDestination(hostname, port)) !==
+            true
+        ) {
+          return false
+        }
+
+        logForDebugging(`Connection allowed to ${hostname}:${port}`)
+        return true
+      } catch (error) {
+        logForDebugging(`Error validating connection: ${error}`, {
           level: 'error',
         })
         return false
       }
-
-      logForDebugging(`Connection allowed to ${hostname}:${port}`)
-      return true
-    } catch (error) {
-      logForDebugging(`Error validating connection: ${error}`, {
-        level: 'error',
-      })
-      return false
     }
-  })
 
   // Override the default connection handler so we can route through a parent
   // HTTP proxy when one is configured. The default handler does a straight
   // net.connect() which fails when direct egress is blocked.
-  socksServer.setConnectionHandler((conn, sendStatus) => {
+  const connectDestination: Socks5Server['connectionHandler'] = (
+    conn,
+    sendStatus,
+  ) => {
     const host = conn.destAddress
     const port = conn.destPort
 
@@ -149,7 +185,11 @@ export function createSocksProxyServer(
           }
         }
       })
-  })
+  }
+  socksServer.setRulesetValidator(validateDestination(!options.proxyAuthToken))
+  socksServer.setConnectionHandler(connectDestination)
+  noAuthServer?.setRulesetValidator(validateDestination(true))
+  noAuthServer?.setConnectionHandler(connectDestination)
 
   // Track every injected client socket so close() can tear them down
   // immediately. A SOCKS connection mid-`dialDirect()` (30s timeout) or
@@ -163,11 +203,61 @@ export function createSocksProxyServer(
       socket.setNoDelay()
       openSockets.add(socket)
       socket.once('close', () => openSockets.delete(socket))
-      socksServer._handleConnection(socket)
+      if (noAuthServer) {
+        dispatchSocksGreeting(socket, socksServer, noAuthServer)
+      } else {
+        socksServer._handleConnection(socket)
+      }
     },
     async close(): Promise<void> {
       for (const socket of openSockets) socket.destroy()
       openSockets.clear()
     },
   }
+}
+
+// The SOCKS library selects exactly one method per server. Inspect only the
+// bounded greeting and pass the unmodified byte stream to the selected parser.
+// Prefer authentication whenever it was offered; a failed login never falls back.
+function dispatchSocksGreeting(
+  socket: Socket,
+  authenticated: Socks5Server,
+  noAuth: Socks5Server,
+): void {
+  let header: Buffer | undefined
+  const timer = setTimeout(() => socket.destroy(), 10_000)
+  timer.unref()
+  const cleanup = () => {
+    clearTimeout(timer)
+    socket.off('readable', readGreeting)
+    socket.off('close', cleanup)
+    socket.off('end', cleanup)
+  }
+  function readGreeting() {
+    if (!header) {
+      header = (socket.read(2) as Buffer | null) ?? undefined
+      if (!header) return
+      if (header[0] !== 5 || header[1] === 0 || header[1]! > 128) {
+        cleanup()
+        socket.destroy()
+        return
+      }
+    }
+    const methods = socket.read(header[1]) as Buffer | null
+    if (!methods) return
+    cleanup()
+    // Restore one buffer including any already received request bytes. The
+    // library requeues unread bytes from each data event at the tail.
+    const pending = socket.read() as Buffer | null
+    socket.unshift(
+      Buffer.concat(pending ? [header, methods, pending] : [header, methods]),
+    )
+    const server =
+      methods.includes(2) || !methods.includes(0) ? authenticated : noAuth
+    server._handleConnection(socket)
+  }
+  socket.once('close', cleanup)
+  socket.once('end', cleanup)
+  socket.on('readable', readGreeting)
+  readGreeting()
 }

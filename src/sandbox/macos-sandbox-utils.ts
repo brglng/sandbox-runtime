@@ -28,6 +28,7 @@ export interface MacOSSandboxParams {
   /** Path to the TLS-termination CA cert; injected as trust env vars. */
   caCertPath?: string
   allowUnixSockets?: string[]
+  allowUnixSocketPaths?: string[]
   allowAllUnixSockets?: boolean
   allowLocalBinding?: boolean
   allowMachLookup?: string[]
@@ -187,6 +188,21 @@ function generateMoveBlockingRules(
   return rules
 }
 
+function isStrictDescendant(candidate: string, ancestor: string): boolean {
+  return (
+    candidate !== ancestor &&
+    candidate.startsWith(ancestor === '/' ? '/' : ancestor + '/')
+  )
+}
+
+/** Directory containing a glob's static prefix. */
+function globBaseDir(globPath: string): string {
+  const staticPrefix = globPath.split(/[*?[\]]/)[0]!
+  return staticPrefix === '/' || !staticPrefix.endsWith('/')
+    ? path.dirname(staticPrefix)
+    : staticPrefix.slice(0, -1)
+}
+
 /**
  * Generate filesystem read rules for sandbox profile
  *
@@ -200,15 +216,6 @@ function generateMoveBlockingRules(
  *   (deny file-read* ...)     ← deny broad regions
  *   (allow file-read* ...)    ← re-allow specific paths within denied regions
  */
-/** Directory containing a glob's static prefix, or undefined at the root. */
-function globBaseDir(globPath: string): string | undefined {
-  const staticPrefix = globPath.split(/[*?[\]]/)[0]
-  if (!staticPrefix || staticPrefix === '/') return undefined
-  return staticPrefix.endsWith('/')
-    ? staticPrefix.slice(0, -1)
-    : path.dirname(staticPrefix)
-}
-
 function generateReadRules(
   config: FsReadRestrictionConfig | undefined,
   logTag: string,
@@ -288,8 +295,9 @@ function generateReadRules(
     if (containsGlobChars(normalized)) {
       const baseDir = globBaseDir(normalized)
       if (
-        baseDir &&
-        allowedSubpaths.some(a => baseDir === a || baseDir.startsWith(a + '/'))
+        allowedSubpaths.some(
+          a => baseDir === a || isStrictDescendant(baseDir, a),
+        )
       ) {
         rules.push(
           `(deny file-read*`,
@@ -299,7 +307,7 @@ function generateReadRules(
       }
       continue
     }
-    if (allowedSubpaths.some(a => normalized.startsWith(a + '/'))) {
+    if (allowedSubpaths.some(a => isStrictDescendant(normalized, a))) {
       rules.push(
         `(deny file-read*`,
         `  (subpath ${escapePath(normalized)})`,
@@ -435,6 +443,7 @@ function generateSandboxProfile({
   socksProxyPort,
   needsNetworkRestriction,
   allowUnixSockets,
+  allowUnixSocketPaths,
   allowAllUnixSockets,
   allowLocalBinding,
   allowMachLookup,
@@ -451,6 +460,7 @@ function generateSandboxProfile({
   socksProxyPort?: number
   needsNetworkRestriction: boolean
   allowUnixSockets?: string[]
+  allowUnixSocketPaths?: string[]
   allowAllUnixSockets?: boolean
   allowLocalBinding?: boolean
   allowMachLookup?: string[]
@@ -685,11 +695,11 @@ function generateSandboxProfile({
       profile.push(
         '(allow network-outbound (remote unix-socket (path-regex #"^/")))',
       )
-    } else if (allowUnixSockets && allowUnixSockets.length > 0) {
+    } else if (allowUnixSockets?.length || allowUnixSocketPaths?.length) {
       // Allow creating AF_UNIX sockets (required for any Unix socket use)
       profile.push('(allow system-socket (socket-domain AF_UNIX))')
       // Allow specific Unix socket paths
-      for (const socketPath of allowUnixSockets) {
+      for (const socketPath of allowUnixSockets ?? []) {
         const normalizedPath = normalizePathForSandbox(socketPath)
         profile.push(
           `(allow network-bind (local unix-socket (subpath ${escapePath(normalizedPath)})))`,
@@ -698,8 +708,13 @@ function generateSandboxProfile({
           `(allow network-outbound (remote unix-socket (subpath ${escapePath(normalizedPath)})))`,
         )
       }
+      for (const socketPath of allowUnixSocketPaths ?? []) {
+        profile.push(
+          `(allow network-bind (local unix-socket (literal ${escapePath(socketPath)})))`,
+          `(allow network-outbound (remote unix-socket (literal ${escapePath(socketPath)})))`,
+        )
+      }
     }
-    // If both allowAllUnixSockets and allowUnixSockets are false/undefined/empty, Unix sockets are blocked by default
 
     // Allow localhost TCP operations for the HTTP proxy
     if (httpProxyPort !== undefined) {
@@ -837,6 +852,7 @@ export function wrapCommandWithSandboxMacOS(
     proxyAuthToken,
     caCertPath,
     allowUnixSockets,
+    allowUnixSocketPaths,
     allowAllUnixSockets,
     allowLocalBinding,
     allowMachLookup,
@@ -901,6 +917,7 @@ export function wrapCommandWithSandboxMacOS(
     socksProxyPort,
     needsNetworkRestriction,
     allowUnixSockets,
+    allowUnixSocketPaths,
     allowAllUnixSockets,
     allowLocalBinding,
     allowMachLookup,

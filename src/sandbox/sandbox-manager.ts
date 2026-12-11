@@ -163,6 +163,12 @@ export interface ISandboxManager {
     customConfig?: Partial<SandboxRuntimeConfig>,
     abortSignal?: AbortSignal,
   ): Promise<string>
+  wrapWithFilesystemOnly(
+    command: string,
+    binShell: string | undefined,
+    filesystem: SandboxRuntimeConfig['filesystem'],
+    abortSignal?: AbortSignal,
+  ): Promise<string>
   wrapWithSandboxArgv(
     command: string,
     binShell?: string | WindowsBinShell,
@@ -421,13 +427,23 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       proxyAuthToken,
     })
 
+    const scopedSocksAuth =
+      config?.network.filterUnauthenticatedSocksDestination !== undefined
     socksProxyServer = createSocksProxyServer({
       filter: (port: number, host: string) =>
         filterNetworkRequest(port, host, sandboxAskCallback),
       parentProxy,
-      proxyAuthToken: config?.network.allowUnauthenticatedSocksProxy
-        ? undefined
-        : proxyAuthToken,
+      proxyAuthToken:
+        !scopedSocksAuth && config?.network.allowUnauthenticatedSocksProxy
+          ? undefined
+          : proxyAuthToken,
+      filterUnauthenticatedDestination: scopedSocksAuth
+        ? (host, port) =>
+            config?.network.filterUnauthenticatedSocksDestination?.(
+              host,
+              port,
+            ) ?? false
+        : undefined,
     })
 
     muxProxyServer = createMuxProxyServer({
@@ -476,6 +492,22 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     if (initializationPromise) {
       await initializationPromise
       return
+    }
+
+    if (
+      runtimeConfig.network.filterUnauthenticatedSocksDestination &&
+      runtimeConfig.network.socksProxyPort !== undefined
+    ) {
+      throw new Error(
+        'filterUnauthenticatedSocksDestination requires the built-in SOCKS listener',
+      )
+    }
+
+    if (
+      getPlatform() !== 'macos' &&
+      runtimeConfig.network.allowUnixSocketPaths?.length
+    ) {
+      throw new Error('Exact Unix socket paths are only supported on macOS')
     }
 
     // Store config for use by other functions
@@ -1225,14 +1257,29 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     return managerContext !== undefined
   }
 
-  async function wrapWithSandbox(
+  function wrapWithSandbox(
     command: string,
     binShell?: string,
     customConfig?: Partial<SandboxRuntimeConfig>,
     abortSignal?: AbortSignal,
   ): Promise<string> {
+    return wrapCommand(command, binShell, customConfig, abortSignal)
+  }
+
+  async function wrapCommand(
+    command: string,
+    binShell?: string,
+    customConfig?: Partial<SandboxRuntimeConfig>,
+    abortSignal?: AbortSignal,
+    filesystemOnly = false,
+  ): Promise<string> {
     abortSignal?.throwIfAborted()
     const platform = getPlatform()
+    if (filesystemOnly && config !== undefined) {
+      throw new Error(
+        'wrapWithFilesystemOnly requires an uninitialized sandbox manager',
+      )
+    }
 
     // filesystem.disabled bypasses ALL filesystem rule generation. Both
     // platform wrappers treat readConfig/writeConfig === undefined as "no
@@ -1388,6 +1435,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           setEnvVars: credentialRestrictions.setEnvVars,
           maskedFileBinds: credentialRestrictions.maskedFileBinds,
           allowUnixSockets: getAllowUnixSockets(),
+          allowUnixSocketPaths: config?.network.allowUnixSocketPaths,
           allowAllUnixSockets: getAllowAllUnixSockets(),
           allowLocalBinding: getAllowLocalBinding(),
           allowMachLookup: getAllowMachLookup(),
@@ -1427,7 +1475,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           maskedFileBinds: credentialRestrictions.maskedFileBinds,
           maskedFileStoreDir: credentialRestrictions.maskedFileStoreDir,
           enableWeakerNestedSandbox: getEnableWeakerNestedSandbox(),
-          allowAllUnixSockets: getAllowAllUnixSockets(),
+          allowAllUnixSockets: filesystemOnly || getAllowAllUnixSockets(),
           binShell,
           seccompConfig: getSeccompConfig(),
           bwrapPath: config?.bwrapPath,
@@ -1452,6 +1500,17 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           `Sandbox configuration is not supported on platform: ${platform}`,
         )
     }
+  }
+
+  // Linux applies Unix socket seccomp even on ordinary filesystem-only wraps.
+  // This explicit uninitialized mode omits that network-layer restriction.
+  function wrapWithFilesystemOnly(
+    command: string,
+    binShell: string | undefined,
+    filesystem: SandboxRuntimeConfig['filesystem'],
+    abortSignal?: AbortSignal,
+  ): Promise<string> {
+    return wrapCommand(command, binShell, { filesystem }, abortSignal, true)
   }
 
   /**
@@ -1631,6 +1690,22 @@ function createManager(legacySingleton: boolean): ISandboxManager {
    */
   function updateConfig(newConfig: SandboxRuntimeConfig): void {
     if (
+      Boolean(config?.network.filterUnauthenticatedSocksDestination) !==
+        Boolean(newConfig.network.filterUnauthenticatedSocksDestination) ||
+      (newConfig.network.filterUnauthenticatedSocksDestination &&
+        newConfig.network.socksProxyPort !== undefined)
+    ) {
+      throw new Error(
+        'Changing the scoped SOCKS authentication mode requires resetting the built-in SOCKS listener',
+      )
+    }
+    if (
+      getPlatform() !== 'macos' &&
+      newConfig.network.allowUnixSocketPaths?.length
+    ) {
+      throw new Error('Exact Unix socket paths are only supported on macOS')
+    }
+    if (
       getPlatform() === 'windows' &&
       config &&
       !sameWindowsStampSet(newConfig)
@@ -1643,12 +1718,13 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         { level: 'warn' },
       )
     }
-    // Deep clone the config to avoid mutations. structuredClone cannot clone
-    // functions, so pull filterRequest out, clone the rest, and put it back —
-    // a function reference is immutable in the sense that matters here.
-    const { filterRequest, ...rest } = newConfig.network
+    // Keep callback references outside structuredClone.
+    const { filterRequest, filterUnauthenticatedSocksDestination, ...rest } =
+      newConfig.network
     config = structuredClone({ ...newConfig, network: rest })
     config.network.filterRequest = filterRequest
+    config.network.filterUnauthenticatedSocksDestination =
+      filterUnauthenticatedSocksDestination
     // Re-resolve parent proxy so hot-reload picks up changes. Note: the proxy
     // servers capture `parentProxy` by value at creation, so changes here take
     // effect only on re-initialize. This keeps the state consistent for the
@@ -2018,6 +2094,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     getLinuxSocksSocketPath,
     waitForNetworkInitialization,
     wrapWithSandbox,
+    wrapWithFilesystemOnly,
     wrapWithSandboxArgv,
     cleanupAfterCommand,
     reset,
