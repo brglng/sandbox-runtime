@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
+import type { Writable } from 'node:stream'
 import {
   existsSync,
   mkdirSync,
@@ -22,6 +23,48 @@ const runtime: typeof Runtime | undefined = enabled
     )
   : undefined
 
+async function within<T>(
+  work: Promise<T>,
+  ms: number,
+  phase: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${phase} exceeded ${ms}ms`)),
+          ms,
+        )
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function resetFixture(
+  reset: () => Promise<void>,
+  paths: string[],
+  failed: boolean,
+) {
+  try {
+    await within(reset(), 3_000, 'manager reset')
+  } catch (error) {
+    if (!failed) throw error
+    console.error('diagnostics fixture reset:', error)
+  } finally {
+    for (const path of paths) {
+      try {
+        rmSync(path, { recursive: true, force: true })
+      } catch (error) {
+        console.error('diagnostics fixture directory cleanup:', error)
+      }
+    }
+  }
+}
+
 async function run(
   wrapped: Pick<SandboxCommandWithDiagnostics, 'command' | 'linuxReport'> &
     Partial<Pick<SandboxCommandWithDiagnostics, 'diagnostics'>>,
@@ -38,26 +81,20 @@ async function run(
   const report = wrapped.linuxReport
   const shell = launch?.shell ?? '/bin/sh'
   const fault = options.observerFault
-  // The combined sandbox has bridge descendants. Do not make the fault
-  // case's completion depend on when those descendants close output pipes.
-  const capture = fault
-    ? mkdtempSync(join(tmpdir(), 'srt-diag-output-'))
-    : undefined
-  const outputPaths = capture
-    ? ([join(capture, 'stdout'), join(capture, 'stderr')] as const)
-    : undefined
-  // The trusted outer shell owns opening and inheriting these descriptors;
-  // the harness never passes raw descriptor numbers to child_process.
-  const shellArgs = outputPaths
-    ? [
-        '-c',
-        `exec >"$1" 2>"$2"\nexec ${wrapped.command}`,
-        'srt-live-test',
-        ...outputPaths,
-      ]
-    : ['-c', `exec ${wrapped.command}`]
+  // Bridge descendants can outlive the launcher or retain output handles.
+  // Capture in files opened by the trusted shell, without passing host FDs.
+  const capture = mkdtempSync(join(tmpdir(), 'srt-diag-output-'))
+  const outputPaths = [
+    join(capture, 'stdout'),
+    join(capture, 'stderr'),
+  ] as const
+  const shellArgs = [
+    '-c',
+    `exec >"$1" 2>"$2"\nexec ${wrapped.command}`,
+    'srt-live-test',
+    ...outputPaths,
+  ]
   let child: ChildProcess | undefined
-  let watchdog: ReturnType<typeof setTimeout> | undefined
   let reportDropped = false
   let reportTranscript = ''
   let phase = 'preparing launcher'
@@ -65,8 +102,8 @@ async function run(
   const started = performance.now()
   function capturedOutput() {
     return {
-      stdout: outputPaths ? readFileSync(outputPaths[0], 'utf8') : '',
-      stderr: outputPaths ? readFileSync(outputPaths[1], 'utf8') : '',
+      stdout: readFileSync(outputPaths[0], 'utf8'),
+      stderr: readFileSync(outputPaths[1], 'utf8'),
     }
   }
   function reportTrace() {
@@ -93,7 +130,7 @@ async function run(
     }
   }
   try {
-    for (const path of outputPaths ?? [])
+    for (const path of outputPaths)
       writeFileSync(path, '', { flag: 'wx', mode: 0o600 })
     // The source gate alone substitutes a linked fault fixture. Load it
     // before spawning so a missing fixture cannot leave a child behind.
@@ -133,27 +170,39 @@ async function run(
     child = subprocess
     const exited = new Promise<number | null>((resolve, reject) => {
       subprocess.once('error', reject)
-      // A fault helper's output goes to files, and finish() bounds report
-      // draining independently. Wait for the actual launcher's exit, not
-      // for close events on auxiliary descriptors owned by descendants.
-      subprocess.once(fault ? 'exit' : 'close', resolve)
-      if (fault)
-        watchdog = setTimeout(
-          () => reject(new Error('launcher did not exit within 8s')),
-          8_000,
-        )
+      subprocess.once('exit', resolve)
     })
-    if (data) {
-      const stream = subprocess.stdio.at(3)
-      if (!stream || !('writable' in stream))
-        throw new Error('Missing workload pipe')
-      stream.on('error', error =>
-        transfers.add(`workload pipe error: ${error.message}`),
+    // A spawn error can arrive while private writes are being flushed.
+    void exited.catch(() => {})
+    const privateTransfers: Promise<void>[] = []
+    function transfer(
+      fd: number,
+      label: string,
+      write: (sink: Writable) => void,
+    ) {
+      const stream = subprocess.stdio.at(fd)
+      privateTransfers.push(
+        new Promise<void>((resolve, reject) => {
+          if (!stream || !('writable' in stream)) {
+            reject(new Error(`missing ${label} pipe`))
+            return
+          }
+          stream.on('error', error => {
+            transfers.add(`${label} pipe error: ${error.message}`)
+            reject(error)
+          })
+          stream.once('close', () =>
+            reject(new Error(`${label} pipe closed before flush`)),
+          )
+          stream.once('finish', () => {
+            transfers.add(`${label} pipe flushed`)
+            resolve()
+          })
+          write(stream)
+        }),
       )
-      if (fault)
-        stream.once('finish', () => transfers.add('workload pipe flushed'))
-      stream.end(data)
     }
+    if (data) transfer(3, 'workload', sink => sink.end(data))
     if (report) {
       const stream = subprocess.stdio[report.fd]
       if (stream && 'readable' in stream) {
@@ -170,30 +219,32 @@ async function run(
           })
         }
       }
-      const helper = subprocess.stdio.at(report.helperFd)
-      if (!helper || !('writable' in helper))
-        throw new Error('Missing helper pipe')
-      helper.on('error', error =>
-        transfers.add(`helper pipe error: ${error.message}`),
-      )
-      if (fault)
-        helper.once('finish', () => transfers.add('helper pipe flushed'))
-      if (faultHelper) helper.end(faultHelper)
-      else report.writeHelper(helper)
+      transfer(report.helperFd, 'helper', sink => {
+        if (faultHelper) sink.end(faultHelper)
+        else report.writeHelper(sink)
+      })
     }
+    phase = 'flushing private transfers'
+    await within(Promise.all(privateTransfers), 4_000, 'private transfer')
     phase = 'waiting for launcher exit'
-    const code = await exited
+    const code = await within(
+      exited,
+      Math.max(0, 8_000 - (performance.now() - started)),
+      'launcher exit',
+    )
     phase = `draining report after launcher exit (${code})`
+    const entries = wrapped.diagnostics
+      ? await within(wrapped.diagnostics.finish(), 1_000, 'report drain')
+      : undefined
     return {
       code,
-      entries: await wrapped.diagnostics?.finish(),
+      entries,
       reportTrace: reportTrace(),
       reportDropped,
       ...capturedOutput(),
       elapsedMs: performance.now() - started,
     }
   } catch (error) {
-    if (!fault) throw error
     let detail: string
     try {
       const { stdout, stderr } = capturedOutput()
@@ -201,22 +252,25 @@ async function run(
     } catch (captureError) {
       detail = `output unavailable: ${captureError}`
     }
+    const invocation = fault
+      ? `observer fault ${fault}`
+      : options.inheritedSeccomp
+        ? 'inherited seccomp fallback'
+        : (options.reportMode ??
+          (report ? 'diagnostic launch' : 'ordinary launch'))
     throw new Error(
-      `observer fault ${fault}: ${error} (${phase}; ${[...transfers].join(', ') || 'no pipe completion'}; ${detail})`,
+      `${invocation} in ${cwd}: ${error} (${phase}; ${[...transfers].join(', ') || 'no private transfer completion'}; wire=${JSON.stringify(reportTrace())}; ${detail})`,
       { cause: error },
     )
   } finally {
-    clearTimeout(watchdog)
     if (child && child.exitCode === null && child.signalCode === null)
       child.kill('SIGKILL')
     child?.stdio.forEach(stream => stream?.destroy())
     wrapped.diagnostics?.cancel()
-    if (capture) {
-      try {
-        rmSync(capture, { recursive: true, force: true })
-      } catch (error) {
-        console.error('observer fixture output cleanup:', error)
-      }
+    try {
+      rmSync(capture, { recursive: true, force: true })
+    } catch (error) {
+      console.error('diagnostics fixture output cleanup:', error)
     }
   }
 }
@@ -298,13 +352,18 @@ else: raise SystemExit(48)' || exit 48; `
               '/bin/sh',
               filesystem,
             )
+      let failed = false
       let wrappedCount = 0
       try {
         if (network)
-          await manager.initialize({
-            network: { allowedDomains: ['example.com'], deniedDomains: [] },
-            filesystem,
-          })
+          await within(
+            manager.initialize({
+              network: { allowedDomains: ['example.com'], deniedDomains: [] },
+              filesystem,
+            }),
+            4_000,
+            'manager initialization',
+          )
         // A namespace failure before this exit sentinel is not specific to
         // the diagnostics helper. Keep the confinement checks below separate.
         const baseline = await (network
@@ -326,7 +385,10 @@ else: raise SystemExit(48)' || exit 48; `
           expect(wrapped.linuxReport?.helperFd).toBe(5)
           running.push(run(wrapped, dir, launch, { traceReport: true }))
         }
-        const results = await Promise.all(running)
+        const results = (await Promise.allSettled(running)).map(result => {
+          if (result.status === 'rejected') throw result.reason
+          return result.value
+        })
         for (const [index, result] of results.entries()) {
           const path = join(dirs[index]!, 'target')
           expect(existsSync(path)).toBe(false)
@@ -407,11 +469,12 @@ else: raise SystemExit(48)' || exit 48; `
           expect(teardown.stdout).toBe('entered\n')
         }
         expect(existsSync(join(dirs[0]!, 'target'))).toBe(false)
+      } catch (error) {
+        failed = true
+        throw error
       } finally {
         while (wrappedCount-- > 0) manager.cleanupAfterCommand()
-        await manager.reset()
-        rmSync(root, { recursive: true, force: true })
-        rmSync(output, { recursive: true, force: true })
+        await resetFixture(() => manager.reset(), [root, output], failed)
       }
     },
     20_000,
@@ -429,12 +492,17 @@ for (const network of [false, true]) {
       const filesystem = { allowWrite: [], denyWrite: [root], denyRead: [] }
       const command =
         '/bin/sleep 0.5; ( : > target ) 2>/dev/null && exit 47; /bin/sleep 0.5; exit 31'
+      let failed = false
       try {
         if (network)
-          await manager.initialize({
-            network: { allowedDomains: ['example.com'], deniedDomains: [] },
-            filesystem,
-          })
+          await within(
+            manager.initialize({
+              network: { allowedDomains: ['example.com'], deniedDomains: [] },
+              filesystem,
+            }),
+            4_000,
+            'manager initialization',
+          )
         const results = await Promise.all(
           dirs.map(async dir =>
             run(
@@ -462,9 +530,11 @@ for (const network of [false, true]) {
             join(dirs[1 - index]!, 'target'),
           )
         }
+      } catch (error) {
+        failed = true
+        throw error
       } finally {
-        await manager.reset()
-        rmSync(root, { recursive: true, force: true })
+        await resetFixture(() => manager.reset(), [root], failed)
       }
     },
     20_000,
