@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test'
+import { rejects } from 'node:assert/strict'
 import {
   createSandboxManager,
   SandboxManager,
@@ -137,11 +138,12 @@ describe('macOS exact filesystem profile', () => {
       expect(wrapped).toContain(`(allow file-read* (literal "${publicFile}"))`)
       expect(wrapped).toContain(`(deny file-write* (subpath "${write}"))`)
       expect(wrapped).not.toContain('(allow file-write* (subpath "/dev/null"))')
-      await expect(
+      await rejects(
         manager.wrapWithSandbox(params.command, params.binShell, {
           filesystem: { ...filesystem, disabled: true },
         }),
-      ).rejects.toThrow('requires macOS filesystem enforcement')
+        /requires macOS filesystem enforcement/,
+      )
     },
   )
 })

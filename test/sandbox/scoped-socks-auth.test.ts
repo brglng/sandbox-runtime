@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { rejects } from 'node:assert/strict'
 import { connect, createServer } from 'node:net'
 import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 
@@ -162,11 +163,11 @@ for (const proxyPort of ['httpProxyPort', 'socksProxyPort'] as const) {
     }
     const error = 'cannot be used with external HTTP or SOCKS proxy ports'
     try {
-      await expect(manager.initialize(external)).rejects.toThrow(error)
+      await rejects(manager.initialize(external), new RegExp(error))
       expect(manager.getConfig()).toBeUndefined()
 
       await manager.initialize(config)
-      await expect(manager.initialize(external)).rejects.toThrow(error)
+      await rejects(manager.initialize(external), new RegExp(error))
       expect(() => manager.updateConfig(external)).toThrow(error)
       expect(manager.getConfig()).toBe(config)
       expect(manager.getProxyAuthToken()).toBeDefined()
