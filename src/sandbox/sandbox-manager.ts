@@ -45,6 +45,7 @@ import {
 } from './trusted-linux-launcher.js'
 import {
   wrapCommandWithSandboxMacOS,
+  checkMacOSRegularFileReadGrantSupport,
   startMacOSSandboxLogMonitor,
 } from './macos-sandbox-utils.js'
 import {
@@ -75,6 +76,12 @@ import {
   expandGlobPattern,
 } from './sandbox-utils.js'
 import { SandboxViolationStore } from './sandbox-violation-store.js'
+import { createMacOSFilesystemDiagnosticsMonitor } from './macos-filesystem-diagnostics.js'
+import {
+  unavailableFilesystemDiagnostics,
+  type FilesystemDiagnostics,
+  type SandboxCommandWithDiagnostics,
+} from './filesystem-diagnostics.js'
 import {
   DEFAULT_SANDBOX_TMPDIR,
   ensureSandboxTempDirectory,
@@ -152,6 +159,10 @@ function unregisterCleanup(cleanup: () => Promise<void>): void {
   }
 }
 
+interface InvocationDiagnosticsRequest {
+  diagnostics: FilesystemDiagnostics
+}
+
 export interface ISandboxManager {
   initialize(
     runtimeConfig: SandboxRuntimeConfig,
@@ -206,14 +217,37 @@ export interface ISandboxManager {
   reset(): Promise<void>
 }
 
+/** Built-in managers expose diagnostics without extending the legacy contract. */
+export interface ISandboxManagerWithDiagnostics extends ISandboxManager {
+  wrapWithSandboxDiagnostics(
+    command: string,
+    binShell?: string,
+    customConfig?: Partial<SandboxRuntimeConfig>,
+    abortSignal?: AbortSignal,
+  ): Promise<SandboxCommandWithDiagnostics>
+  wrapWithFilesystemOnlyDiagnostics(
+    command: string,
+    binShell: string | undefined,
+    filesystem: SandboxRuntimeConfig['filesystem'],
+    abortSignal?: AbortSignal,
+  ): Promise<SandboxCommandWithDiagnostics>
+}
+
 function createManager(
   legacySingleton: boolean,
   trustedLauncher?: TrustedLinuxLauncher,
-): ISandboxManager {
+): ISandboxManagerWithDiagnostics {
   // ============================================================================
   // Private Session State
   // ============================================================================
 
+  let sessionOwnsCleanup = false
+  const macOSFilesystemDiagnostics = createMacOSFilesystemDiagnosticsMonitor(
+    undefined,
+    () => {
+      if (!sessionOwnsCleanup) unregisterCleanup(reset)
+    },
+  )
   let config: SandboxRuntimeConfig | undefined
   let httpProxyServer: ReturnType<typeof createHttpProxyServer> | undefined
   let socksProxyServer: SocksProxyWrapper | undefined
@@ -586,7 +620,8 @@ function createManager(
       logForDebugging('Started Linux seccomp violation monitor')
     }
 
-    // Register cleanup handlers first time
+    // Session cleanup stays registered after the last diagnostics scope closes.
+    sessionOwnsCleanup = true
     registerCleanup(reset, resetSession)
 
     // Windows: validate provisioning + filesystem config BEFORE any
@@ -1292,6 +1327,7 @@ function createManager(
     customConfig?: Partial<SandboxRuntimeConfig>,
     abortSignal?: AbortSignal,
     filesystemOnly = false,
+    diagnosticsRequest?: InvocationDiagnosticsRequest,
   ): Promise<string> {
     abortSignal?.throwIfAborted()
     const platform = getPlatform()
@@ -1322,11 +1358,23 @@ function createManager(
       allowRead: [...(filesystemConfig.allowRead ?? [])],
       allowWrite: [...filesystemConfig.allowWrite],
       allowReadFiles: [...filesystemConfig.macOSExactFilesystem.allowReadFiles],
+      regularFileReadGrants: [
+        ...(filesystemConfig.macOSExactFilesystem.regularFileReadGrants ?? []),
+      ],
     }
     if (exactFilesystem && (platform !== 'macos' || fsDisabled)) {
       throw new Error(
         'Exact filesystem policy requires macOS filesystem enforcement',
       )
+    }
+    if (exactFilesystem?.regularFileReadGrants.length) {
+      const supported = await checkMacOSRegularFileReadGrantSupport()
+      abortSignal?.throwIfAborted()
+      if (!supported) {
+        throw new Error(
+          'macOS regular-file read grants are unavailable without verified Seatbelt enforcement',
+        )
+      }
     }
     if (!fsDisabled && (platform === 'macos' || platform === 'linux')) {
       ensureSandboxTempDirectory(DEFAULT_SANDBOX_TMPDIR)
@@ -1458,7 +1506,16 @@ function createManager(
       customConfig?.allowBrowserProcess ?? config?.allowBrowserProcess
 
     switch (platform) {
-      case 'macos':
+      case 'macos': {
+        if (diagnosticsRequest) abortSignal?.throwIfAborted()
+        const scope =
+          diagnosticsRequest && !resetPromise && !fsDisabled
+            ? macOSFilesystemDiagnostics.open(abortSignal)
+            : undefined
+        if (scope && diagnosticsRequest) {
+          registerCleanup(reset, resetSession)
+          diagnosticsRequest.diagnostics = scope.diagnostics
+        }
         // macOS sandbox profiles support glob patterns directly.
         return wrapCommandWithSandboxMacOS({
           command,
@@ -1480,6 +1537,7 @@ function createManager(
           allowLocalBinding: getAllowLocalBinding(),
           allowMachLookup: getAllowMachLookup(),
           ignoreViolations: getIgnoreViolations(),
+          filesystemDiagnosticTag: scope?.tag,
           allowPty,
           allowBrowserProcess,
           allowProcessSignals:
@@ -1488,6 +1546,7 @@ function createManager(
           allowAppleEvents: getAllowAppleEvents(),
           binShell,
         })
+      }
 
       case 'linux':
         return wrapCommandWithSandboxLinux({
@@ -1555,6 +1614,47 @@ function createManager(
     return wrapCommand(command, binShell, { filesystem }, abortSignal, true)
   }
 
+  async function wrapWithSandboxDiagnostics(
+    command: string,
+    binShell?: string,
+    customConfig?: Partial<SandboxRuntimeConfig>,
+    abortSignal?: AbortSignal,
+    filesystemOnly = false,
+  ): Promise<SandboxCommandWithDiagnostics> {
+    const request: InvocationDiagnosticsRequest = {
+      diagnostics: unavailableFilesystemDiagnostics,
+    }
+    try {
+      const wrapped = await wrapCommand(
+        command,
+        binShell,
+        customConfig,
+        abortSignal,
+        filesystemOnly,
+        request,
+      )
+      return { command: wrapped, ...request }
+    } catch (error) {
+      request.diagnostics.cancel()
+      throw error
+    }
+  }
+
+  function wrapWithFilesystemOnlyDiagnostics(
+    command: string,
+    binShell: string | undefined,
+    filesystem: SandboxRuntimeConfig['filesystem'],
+    abortSignal?: AbortSignal,
+  ): Promise<SandboxCommandWithDiagnostics> {
+    return wrapWithSandboxDiagnostics(
+      command,
+      binShell,
+      { filesystem },
+      abortSignal,
+      true,
+    )
+  }
+
   /**
    * Wrap `command` for the sandbox and return a spawn descriptor:
    * `{ argv, env }`, suitable for
@@ -1590,6 +1690,20 @@ function createManager(
     const platform = getPlatform()
 
     if (platform === 'windows') {
+      const assertNoMacOSGrants = () => {
+        // Session filesystem restrictions and per-call overlays coexist here.
+        if (
+          config?.filesystem.macOSExactFilesystem?.regularFileReadGrants
+            ?.length ||
+          customConfig?.filesystem?.macOSExactFilesystem?.regularFileReadGrants
+            ?.length
+        ) {
+          throw new Error(
+            'Exact filesystem policy requires macOS filesystem enforcement',
+          )
+        }
+      }
+      assertNoMacOSGrants()
       const hasNetworkConfig =
         customConfig?.network?.allowedDomains !== undefined ||
         config?.network?.allowedDomains !== undefined
@@ -1599,6 +1713,7 @@ function createManager(
             'Sandbox network proxy is not initialized. Initialize the sandbox before running commands.',
           )
         }
+        assertNoMacOSGrants()
       }
       const credentialRestrictions = getCredentialRestrictions(
         customConfig?.credentials ?? config?.credentials,
@@ -1918,6 +2033,8 @@ function createManager(
 
   async function resetSession(): Promise<void> {
     unregisterCleanup(reset)
+    sessionOwnsCleanup = false
+    macOSFilesystemDiagnostics.cancelAll()
     // Windows: release this session's sandbox-user ACEs. Best-effort
     // — log anomalies rather than throw, so teardown always
     // completes. Leftover ACEs are recoverable later via
@@ -2140,6 +2257,8 @@ function createManager(
     waitForNetworkInitialization,
     wrapWithSandbox,
     wrapWithFilesystemOnly,
+    wrapWithSandboxDiagnostics,
+    wrapWithFilesystemOnlyDiagnostics,
     wrapWithSandboxArgv,
     cleanupAfterCommand,
     reset,
@@ -2155,7 +2274,7 @@ function createManager(
 }
 
 /** Create an independent macOS/Linux sandbox session with its own policy and proxies. */
-export function createSandboxManager(): ISandboxManager {
+export function createSandboxManager(): ISandboxManagerWithDiagnostics {
   return createManager(false)
 }
 
@@ -2177,4 +2296,5 @@ export function createTrustedLinuxSandboxManager(
 }
 
 /** Backwards-compatible process-wide manager, including Windows support. */
-export const SandboxManager: ISandboxManager = createManager(true)
+export const SandboxManager: ISandboxManagerWithDiagnostics =
+  createManager(true)

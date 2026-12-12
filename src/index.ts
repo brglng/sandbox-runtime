@@ -4,7 +4,14 @@ export {
   createSandboxManager,
   createTrustedLinuxSandboxManager,
   type ISandboxManager,
+  type ISandboxManagerWithDiagnostics,
 } from './sandbox/sandbox-manager.js'
+export {
+  supportsInvocationFilesystemDiagnostics,
+  type FilesystemDiagnostic,
+  type FilesystemDiagnostics,
+  type SandboxCommandWithDiagnostics,
+} from './sandbox/filesystem-diagnostics.js'
 export { SandboxViolationStore } from './sandbox/sandbox-violation-store.js'
 
 // Configuration types and schemas
@@ -46,6 +53,7 @@ export type {
 
 // Platform-specific utilities
 export {
+  checkMacOSRegularFileReadGrantSupport,
   supportsMacOSExactFilesystem,
   supportsTrustedMacOSBootstrap,
   type SandboxViolationEvent,

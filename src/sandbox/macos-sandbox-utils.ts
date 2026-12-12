@@ -1,6 +1,16 @@
 import { quote } from '../utils/shell-quote.js'
 import { spawn } from 'child_process'
-import { accessSync, constants, statSync } from 'node:fs'
+import {
+  accessSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import * as path from 'path'
 import { logForDebugging } from '../utils/debug.js'
 import {
@@ -27,15 +37,22 @@ type ExactFilesystem = {
   allowRead: readonly string[]
   allowWrite: readonly string[]
   allowReadFiles: readonly string[]
+  regularFileReadGrants?: readonly string[]
 }
 
-function generateExactFileRules(fs: ExactFilesystem, logTag: string): string[] {
+export function generateExactFileRules(
+  fs: ExactFilesystem,
+  logTag: string,
+  diagnostics: boolean,
+): string[] {
+  const grants = fs.regularFileReadGrants ?? []
   for (const entry of [
     ...fs.denyRead,
     ...fs.denyWrite,
     ...fs.allowRead,
     ...fs.allowWrite,
     ...fs.allowReadFiles,
+    ...grants,
   ]) {
     if (
       !entry.startsWith('/') ||
@@ -54,11 +71,19 @@ function generateExactFileRules(fs: ExactFilesystem, logTag: string): string[] {
   }
   const within = (entry: string, root: string) =>
     entry === root || isStrictDescendant(entry, root)
-  const denyWrite = [...new Set([...fs.denyRead, ...fs.denyWrite])]
+  const hardDenyWrite = [...new Set([...fs.denyRead, ...fs.denyWrite])]
+  const denyWrite = [...new Set([...hardDenyWrite, ...grants])]
   if (
     denyWrite.includes('/') ||
+    grants.some((grant, i) =>
+      [...hardDenyWrite, ...fs.allowReadFiles, ...grants.slice(0, i)].some(
+        entry => overlapsMacOSPath(entry, grant),
+      ),
+    ) ||
     fs.allowRead.some(entry => fs.denyRead.some(root => within(entry, root))) ||
-    fs.allowWrite.some(entry => denyWrite.some(root => within(entry, root))) ||
+    fs.allowWrite.some(entry =>
+      hardDenyWrite.some(root => within(entry, root)),
+    ) ||
     fs.allowReadFiles.some(
       entry =>
         !fs.denyRead.some(root => root === path.posix.dirname(entry)) ||
@@ -78,21 +103,87 @@ function generateExactFileRules(fs: ExactFilesystem, logTag: string): string[] {
     op: string,
     paths: readonly string[],
     matcher = 'subpath',
-  ) => paths.map(entry => `(${action} ${op} (${matcher} ${escapePath(entry)}))`)
-  // Broad allowances go first. Only explicit exact-file reads and directory
-  // metadata may follow the read denies. Never reopen protected moves.
+  ) =>
+    paths.map(entry => {
+      const message =
+        diagnostics && action === 'deny' ? ` (with message "${logTag}")` : ''
+      return `(${action} ${op} (${matcher} ${escapePath(entry)})${message})`
+    })
+  // The new exception precedes hard denies. Directory traversal metadata for
+  // legacy paths must not reopen a grant path if its vnode stops being a file.
   return [
     '(allow file-read*)',
     ...rules('allow', 'file-read*', fs.allowRead),
+    ...rules('deny', 'file-read*', grants),
+    ...grants.map(
+      grant =>
+        `(allow file-read-data file-read-metadata (require-all (literal ${escapePath(grant)}) (vnode-type REGULAR-FILE)))`,
+    ),
     ...rules('deny', 'file-read*', fs.denyRead),
     ...rules('allow', 'file-read*', fs.allowReadFiles, 'literal'),
     ...(fs.denyRead.length
-      ? ['(allow file-read-metadata (vnode-type DIRECTORY))']
+      ? [
+          grants.length
+            ? `(allow file-read-metadata (require-all (vnode-type DIRECTORY) ${grants.map(grant => `(require-not (subpath ${escapePath(grant)}))`).join(' ')}))`
+            : '(allow file-read-metadata (vnode-type DIRECTORY))',
+        ]
       : []),
     ...rules('allow', 'file-write*', fs.allowWrite),
     ...rules('deny', 'file-write*', denyWrite),
+    ...rules('deny', 'file-link', grants),
     ...generateMoveBlockingRules(denyWrite, logTag),
   ]
+}
+
+function overlapsMacOSPath(left: string, right: string): boolean {
+  // Reject possible aliases even on a case-sensitive volume.
+  const a = left.normalize('NFD').toUpperCase()
+  const b = right.normalize('NFD').toUpperCase()
+  return a === b || isStrictDescendant(a, b) || isStrictDescendant(b, a)
+}
+
+function validateRegularFileReadGrants(fs: ExactFilesystem): void {
+  const grants = fs.regularFileReadGrants ?? []
+  if (!grants.length) return
+  const protectedPaths = [
+    ...fs.denyRead,
+    ...fs.denyWrite,
+    ...fs.allowReadFiles,
+  ].map(canonicalExistingPrefix)
+  for (const grant of grants) {
+    const stat = lstatSync(grant, { throwIfNoEntry: false })
+    if (
+      !stat?.isFile() ||
+      stat.nlink !== 1 ||
+      realpathSync.native(grant) !== grant
+    ) {
+      throw new Error(
+        'macOS regular-file read grants require existing canonical regular files with one link',
+      )
+    }
+    if (protectedPaths.some(entry => overlapsMacOSPath(entry, grant))) {
+      throw new Error(
+        'Overlapping exact macOS filesystem rules are not representable',
+      )
+    }
+  }
+}
+
+function canonicalExistingPrefix(entry: string): string {
+  try {
+    return realpathSync.native(entry)
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
+      entry === '/' ||
+      lstatSync(entry, { throwIfNoEntry: false })
+    )
+      throw error
+    return path.join(
+      canonicalExistingPrefix(path.dirname(entry)),
+      path.basename(entry),
+    )
+  }
 }
 
 function resolveSandboxShell(shell: string): string | undefined {
@@ -145,6 +236,7 @@ export interface MacOSSandboxParams {
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
   binShell?: string
+  filesystemDiagnosticTag?: string
 }
 
 export interface SandboxViolationEvent {
@@ -542,6 +634,7 @@ function generateSandboxProfile({
   enableWeakerNetworkIsolation = false,
   allowAppleEvents = false,
   logTag,
+  filesystemDiagnostics,
 }: {
   readConfig: FsReadRestrictionConfig | undefined
   writeConfig: FsWriteRestrictionConfig | undefined
@@ -560,6 +653,7 @@ function generateSandboxProfile({
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
   logTag: string
+  filesystemDiagnostics: boolean
 }): string {
   const profile: string[] = [
     '(version 1)',
@@ -841,7 +935,9 @@ function generateSandboxProfile({
   profile.push('')
 
   if (exactFilesystem) {
-    profile.push(...generateExactFileRules(exactFilesystem, logTag))
+    profile.push(
+      ...generateExactFileRules(exactFilesystem, logTag, filesystemDiagnostics),
+    )
   } else {
     profile.push(
       '; File read',
@@ -924,6 +1020,185 @@ function generateSandboxProfile({
   return profile.join('\n')
 }
 
+let macOSRegularFileReadGrantsVerified = false
+let macOSRegularFileReadGrantProbe: Promise<boolean> | undefined
+
+/** Reports whether this process verified native enforcement of exact regular-file grants. */
+export function checkMacOSRegularFileReadGrantSupport(): Promise<boolean> {
+  return (macOSRegularFileReadGrantProbe ??=
+    probeMacOSRegularFileReadGrants().then(verified => {
+      macOSRegularFileReadGrantsVerified = verified
+      return verified
+    }))
+}
+
+async function probeMacOSRegularFileReadGrants(): Promise<boolean> {
+  if (process.platform !== 'darwin') return false
+  let temp: string | undefined
+  try {
+    temp = mkdtempSync('/private/tmp/srt-read-grant-')
+    const root = realpathSync.native(temp)
+    const grantDirectory = path.join(root, 'grant-scope')
+    const grant = path.join(grantDirectory, 'approved')
+    const hardDeny = path.join(root, 'hard-deny')
+    const deniedFile = path.join(hardDeny, 'protected')
+    const legacyException = path.join(hardDeny, 'legacy')
+    const sibling = path.join(root, 'neighbor')
+    mkdirSync(hardDeny)
+    mkdirSync(grantDirectory)
+    for (const entry of [grant, deniedFile, legacyException, sibling])
+      writeFileSync(entry, 'fixture')
+    // The production profile already denies file-link by default. Use a
+    // separate launcher control to prove this filesystem can create the link.
+    if (
+      !(await runRegularFileGrantProbe(
+        '(version 1) (allow default)',
+        `
+      /bin/ln "$1" "$1.link" && [ "$1" -ef "$1.link" ] &&
+        /bin/rm "$1.link" && printf 'ok\\n'
+    `,
+        [sibling],
+      ))
+    )
+      return false
+    const profile = (enabled: boolean) =>
+      generateSandboxProfile({
+        readConfig: undefined,
+        writeConfig: undefined,
+        exactFilesystem: {
+          denyRead: enabled ? [hardDeny] : [hardDeny, grant],
+          denyWrite: [],
+          allowRead: [root],
+          allowWrite: [root],
+          allowReadFiles: [legacyException],
+          regularFileReadGrants: enabled ? [grant] : [],
+        },
+        needsNetworkRestriction: false,
+        logTag: 'SRT_REGULAR_FILE_READ_GRANT_PROBE',
+        filesystemDiagnostics: false,
+      })
+    // The sibling control distinguishes denied operations from a broken launch.
+    const controls = `
+      [ "$(/bin/cat "$2")" = fixture ] || exit 10
+      printf 'control' >> "$2" || exit 11
+      if /bin/cat "$3"; then exit 12; fi
+      [ "$(/bin/cat "$4")" = fixture ] || exit 19
+    `
+    const paths = [grant, sibling, deniedFile, legacyException, grantDirectory]
+    const baseline = await runRegularFileGrantProbe(
+      profile(false),
+      controls +
+        `
+      if /bin/cat "$1"; then exit 13; fi
+      printf 'ok\\n'
+    `,
+      paths,
+    )
+    if (!baseline) return false
+    writeFileSync(sibling, 'fixture')
+    return await runRegularFileGrantProbe(
+      profile(true),
+      controls +
+        `
+      [ "$(/bin/cat "$1")" = fixture ] || exit 14
+      if (printf changed >> "$1"); then exit 15; fi
+      if /bin/ln "$1" "$2.link"; then exit 20; fi
+      [ ! -e "$2.link" ] || exit 27
+      printf fixture > "$2.move" || exit 21
+      /bin/mv "$2.move" "$2.moved" && [ ! -e "$2.move" ] &&
+        [ -f "$2.moved" ] && /bin/rm "$2.moved" && [ ! -e "$2.moved" ] || exit 22
+      /bin/mkdir "$2.dir" && /bin/mv "$2.dir" "$2.moved-dir" &&
+        [ ! -e "$2.dir" ] && [ -d "$2.moved-dir" ] || exit 28
+      if /bin/mv "$1" "$1.moved"; then exit 23; fi
+      if /bin/mv "$5" "$5.moved"; then exit 24; fi
+      if /bin/rm "$1"; then exit 25; fi
+      [ "$(/bin/cat "$1")" = fixture ] || exit 26
+      printf 'ready\\n'
+      read -r token && [ "$token" = proceed ] || exit 16
+      if [ -d "$1" ] || /bin/cat "$1/child"; then exit 17; fi
+      if (printf changed >> "$1/child"); then exit 18; fi
+      printf 'ok\\n'
+    `,
+      paths,
+      () => {
+        // Change vnode type after the sandbox has already read the original file.
+        rmSync(grant)
+        mkdirSync(grant)
+        writeFileSync(path.join(grant, 'child'), 'fixture')
+      },
+    )
+  } catch {
+    return false
+  } finally {
+    if (temp) {
+      try {
+        rmSync(temp, { recursive: true, force: true })
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+}
+
+function runRegularFileGrantProbe(
+  profile: string,
+  script: string,
+  paths: string[],
+  replaceGrant?: () => void,
+): Promise<boolean> {
+  return new Promise(resolve => {
+    const child = spawn(
+      '/usr/bin/sandbox-exec',
+      [
+        '-p',
+        profile,
+        '/bin/sh',
+        '-c',
+        script,
+        'srt-read-grant-probe',
+        ...paths,
+      ],
+      {
+        cwd: '/private/tmp',
+        env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+        stdio: ['pipe', 'pipe', 'ignore'],
+      },
+    )
+    const expected = replaceGrant ? 'ready\nok\n' : 'ok\n'
+    let output = ''
+    let replaced = false
+    let failed = false
+    const stop = () => {
+      failed = true
+      child.kill('SIGKILL')
+    }
+    const timer = setTimeout(stop, 3000)
+    child.on('error', stop)
+    child.stdin.on('error', stop)
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (failed) return
+      output += chunk.toString('utf8')
+      if (!expected.startsWith(output)) {
+        stop()
+        return
+      }
+      if (replaceGrant && !replaced && output === 'ready\n') {
+        replaced = true
+        try {
+          replaceGrant()
+          child.stdin.end('proceed\n')
+        } catch {
+          stop()
+        }
+      }
+    })
+    child.on('close', code => {
+      clearTimeout(timer)
+      resolve(!failed && code === 0 && output === expected)
+    })
+  })
+}
+
 /**
  * Escape path for sandbox profile using JSON.stringify for proper escaping
  */
@@ -961,6 +1236,7 @@ export function wrapCommandWithSandboxMacOS(
     enableWeakerNetworkIsolation = false,
     allowAppleEvents = false,
     binShell,
+    filesystemDiagnosticTag,
   } = params
 
   // SBPL cannot redirect a read to different bytes, so whole-file masking
@@ -1008,7 +1284,7 @@ export function wrapCommandWithSandboxMacOS(
     return command
   }
 
-  const logTag = generateLogTag(command)
+  const logTag = filesystemDiagnosticTag ?? generateLogTag(command)
 
   const profile = generateSandboxProfile({
     readConfig,
@@ -1028,7 +1304,17 @@ export function wrapCommandWithSandboxMacOS(
     enableWeakerNetworkIsolation,
     allowAppleEvents,
     logTag,
+    filesystemDiagnostics: filesystemDiagnosticTag !== undefined,
   })
+
+  if (exactFilesystem?.regularFileReadGrants?.length) {
+    validateRegularFileReadGrants(exactFilesystem)
+    if (!macOSRegularFileReadGrantsVerified) {
+      throw new Error(
+        'macOS regular-file read grants are unavailable without verified Seatbelt enforcement',
+      )
+    }
+  }
 
   // Generate proxy environment variables using shared utility
   const proxyEnvArgs = generateProxyEnvVars(

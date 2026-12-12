@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
+import { rejects } from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import {
   existsSync,
@@ -1234,6 +1235,31 @@ describe.if(isWindows)(
       const base = createTestConfig()
       return { ...base, filesystem: { ...base.filesystem, ...fs } }
     }
+
+    it('rejects macOS regular-file grants from the initialized Windows argv policy', async () => {
+      const base = createTestConfig()
+      const config = createFsTestConfig({
+        macOSExactFilesystem: {
+          allowReadFiles: [],
+          regularFileReadGrants: ['/private/tmp/unsupported-approved-file'],
+        },
+      })
+      await SandboxManager.initialize(config)
+      try {
+        await rejects(
+          SandboxManager.wrapWithSandboxArgv('echo harmless'),
+          /requires macOS filesystem enforcement/,
+        )
+        await rejects(
+          SandboxManager.wrapWithSandboxArgv('echo harmless', undefined, {
+            filesystem: base.filesystem,
+          }),
+          /requires macOS filesystem enforcement/,
+        )
+      } finally {
+        await SandboxManager.reset()
+      }
+    }, 60_000)
 
     async function rexecSandboxed(cmd: string, fs: FsOverrides) {
       await SandboxManager.initialize(createFsTestConfig(fs))

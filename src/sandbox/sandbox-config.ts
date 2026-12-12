@@ -717,11 +717,15 @@ export const FilesystemConfigSchema = z.object({
         'still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
     ),
   macOSExactFilesystem: z
-    .object({ allowReadFiles: z.array(filesystemPathSchema) })
+    .object({
+      allowReadFiles: z.array(filesystemPathSchema),
+      regularFileReadGrants: z.array(filesystemPathSchema).optional(),
+    })
     .optional()
     .describe(
       'Render only caller-validated canonical absolute literal filesystem paths on macOS. ' +
-        'No implicit write paths are added. allowReadFiles is for intentional exact-file read exceptions.',
+        'No implicit write paths are added. allowReadFiles is for legacy exceptions. ' +
+        'regularFileReadGrants explicitly protects each approved path as read-only and regular-file-only.',
     ),
   denyRead: z.array(filesystemPathSchema).describe('Paths denied for reading'),
   allowRead: z
