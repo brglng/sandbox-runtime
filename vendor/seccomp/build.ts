@@ -1,4 +1,4 @@
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { run, setup } from '../build-common.js'
 
@@ -54,16 +54,28 @@ writeFileSync(
     '#endif\n',
 )
 
-run([
-  'gcc',
-  ...cflags,
-  '-I',
-  OUT,
-  '-o',
-  join(OUT, 'apply-seccomp'),
-  join(SRC, 'apply-seccomp.c'),
-])
-run(['strip', join(OUT, 'apply-seccomp')])
-rmSync(header)
+function buildHelper(output: string, extra: string[] = []) {
+  run([
+    'gcc',
+    ...cflags,
+    ...extra,
+    '-I',
+    OUT,
+    '-o',
+    output,
+    join(SRC, 'apply-seccomp.c'),
+  ])
+  run(['strip', output])
+  console.log('built ' + output)
+}
 
-console.log('built ' + join(OUT, 'apply-seccomp'))
+buildHelper(join(OUT, 'apply-seccomp'))
+if (process.argv.includes('--diagnostics-test')) {
+  // Keep native test artifacts outside vendor/seccomp, which npm packages.
+  const testOut = join(SRC, '../../test/sandbox/fixtures/.native')
+  mkdirSync(testOut, { recursive: true })
+  buildHelper(join(testOut, 'apply-seccomp-diagnostics-v1'), [
+    '-DSRT_DIAGNOSTICS_V1',
+  ])
+}
+rmSync(header)

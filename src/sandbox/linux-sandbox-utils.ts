@@ -804,7 +804,8 @@ function linuxBridgeListener(
 function assertTrustedLinuxBridgeSocket(socket: string) {
   if (
     !path.isAbsolute(socket) ||
-    /[,:'"\\\[\](){}\x00-\x1f\x7f]/.test(socket)
+    /[,:'"\\[\](){}]/.test(socket) ||
+    [...socket].some(char => char < ' ' || char === '\x7f')
   ) {
     throw new Error(
       'Trusted Linux bridge socket path cannot be represented as a socat address',

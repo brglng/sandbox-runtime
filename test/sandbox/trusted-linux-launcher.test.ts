@@ -1,8 +1,17 @@
 import { expect, test } from 'bun:test'
+import { rejects } from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Writable } from 'node:stream'
 import {
   cleanupBwrapMountPoints,
   wrapCommandWithSandboxLinux,
@@ -16,6 +25,10 @@ import {
   isTrustedLinuxExecutablePath,
   type TrustedLinuxLauncher,
 } from '../../src/sandbox/trusted-linux-launcher.js'
+import {
+  renderLinuxDiagnosticsFixture,
+  snapshotLinuxDiagnosticsHelper,
+} from './fixtures/linux-filesystem-diagnostics.js'
 
 test('trusted Linux accepts the Ubuntu Noble socat package target only under known system bin directories', () => {
   expect(isTrustedLinuxExecutablePath('socat', '/usr/bin/socat1')).toBe(true)
@@ -182,14 +195,15 @@ test('trusted Linux launches without a bridge preserve filtered network and file
       cleanupBwrapMountPoints()
     }
   }
-  await expect(
+  await rejects(
     wrapCommandWithSandboxLinux({
       ...fixture,
       needsNetworkRestriction: true,
       allowAllUnixSockets: true,
       trustedLauncher: { ...launcher },
     }),
-  ).rejects.toThrow('requires the Unix-socket filter')
+    /requires the Unix-socket filter/,
+  )
 })
 
 test('trusted no-bridge observation metadata is assigned to the filter, not the bootstrap environment', async () => {
@@ -259,7 +273,7 @@ test('trusted workload restore preserves exact text and stdin, and refuses incom
 })
 
 test('trusted Linux profile refuses a changed bootstrap snapshot before rendering', async () => {
-  await expect(
+  await rejects(
     wrapCommandWithSandboxLinux({
       ...fixture,
       needsNetworkRestriction: true,
@@ -270,16 +284,141 @@ test('trusted Linux profile refuses a changed bootstrap snapshot before renderin
         },
       },
     }),
-  ).rejects.toThrow('fixture identity changed')
+    /fixture identity changed/,
+  )
 })
 
 test('trusted Linux profile does not resolve an inner shell using a host command', async () => {
-  await expect(
+  await rejects(
     wrapCommandWithSandboxLinux({
       ...fixture,
       binShell: 'sh',
       needsNetworkRestriction: true,
       trustedLauncher: { ...launcher },
     }),
-  ).rejects.toThrow("Shell 'sh' not found in PATH")
+    /Shell 'sh' not found in PATH/,
+  )
+})
+
+test('trusted diagnostics launch only the private snapshot; the bridge setup and filter policy are preserved', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'srt-private-report-'))
+  const proxy = join(dir, 'proxy.sock')
+  writeFileSync(proxy, '')
+  const tag = 'a'.repeat(32)
+  let wrapped = 0
+  try {
+    for (const network of [true, false]) {
+      const common = {
+        ...fixture,
+        needsNetworkRestriction: network,
+        allowAllUnixSockets: !network,
+        httpSocketPath: network ? proxy : undefined,
+        socksSocketPath: network ? proxy : undefined,
+        writeConfig: { allowOnly: [], denyWithinAllow: [] },
+      }
+      const wrappedCommand = await wrapCommandWithSandboxLinux({
+        ...common,
+        trustedLauncher: { ...launcher },
+      })
+      wrapped++
+      const usual = wrapperArgv(wrappedCommand)
+      expect(usual.filter(arg => arg === '--ro-bind-data')).toHaveLength(1)
+      const argv = wrapperArgv(
+        renderLinuxDiagnosticsFixture(
+          wrappedCommand,
+          tag,
+          network,
+          launcher.seccomp,
+        ),
+      )
+      const helperMount = argv.findIndex(arg =>
+        arg.startsWith('/dev/.srt-helper-'),
+      )
+      const snapshot = argv[helperMount]
+      expect(argv.slice(helperMount - 4, helperMount + 6)).toEqual([
+        '--perms',
+        '0500',
+        '--ro-bind-data',
+        '5',
+        snapshot,
+        '--',
+        snapshot,
+        network ? 'restrict-unix' : 'observe-only',
+        tag,
+        network ? '--bridge' : '--',
+      ])
+      const normalized = (args: string[], end: number) =>
+        args
+          .slice(0, end)
+          .map(arg => arg.replace(/^\/dev\/\.srt-env-.*$/, '(payload)'))
+      expect(normalized(argv, helperMount - 4)).toEqual(
+        normalized(usual, usual.indexOf('--')),
+      )
+      if (network) {
+        expect(argv[helperMount + 6]).toBe(launcher.shell)
+        const script = argv[helperMount + 7]!
+        expect(script.slice(0, script.indexOf('printf R; wait'))).toBe(
+          usual.at(-1)!.slice(0, usual.at(-1)!.indexOf(`${launcher.seccomp} `)),
+        )
+      }
+      expect(argv.includes('--unshare-net')).toBe(network)
+    }
+  } finally {
+    while (wrapped-- > 0) cleanupBwrapMountPoints()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('snapshotLinuxDiagnosticsHelper transfers the same bytes after the source is replaced, without exposing a mutable buffer', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'srt-report-snapshot-')))
+  const helper = join(dir, 'helper')
+  const alias = join(dir, 'alias')
+  try {
+    writeFileSync(helper, 'original bytes')
+    symlinkSync(helper, alias)
+    const write = snapshotLinuxDiagnosticsHelper(helper)
+    expect(write).toBeDefined()
+    expect(snapshotLinuxDiagnosticsHelper(alias)).toBeUndefined()
+    renameSync(helper, join(dir, 'old'))
+    writeFileSync(helper, 'replacement')
+    for (let i = 0; i < 2; i++) {
+      const bytes = await new Promise<string>(resolve => {
+        write?.(
+          new Writable({
+            write(chunk: Buffer, _encoding, done) {
+              resolve(chunk.toString())
+              chunk.fill(0)
+              done()
+            },
+          }),
+        )
+      })
+      expect(bytes).toBe('original bytes')
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Linux diagnostics fixture refuses a wrapper without a private proc mount', async () => {
+  const command = await wrapCommandWithSandboxLinux({
+    ...fixture,
+    writeConfig: { allowOnly: [], denyWithinAllow: [] },
+    trustedLauncher: { ...launcher },
+    needsNetworkRestriction: false,
+    allowAllUnixSockets: true,
+    enableWeakerNestedSandbox: true,
+  })
+  try {
+    expect(() =>
+      renderLinuxDiagnosticsFixture(
+        command,
+        'a'.repeat(32),
+        false,
+        launcher.seccomp,
+      ),
+    ).toThrow('require isolated /proc')
+  } finally {
+    cleanupBwrapMountPoints()
+  }
 })

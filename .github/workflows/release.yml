@@ -71,8 +71,8 @@ jobs:
           if-no-files-found: error
 
   verify-package:
-    # Proves getSrtWinPath() resolves and runs the host-arch (x64)
-    # prebuilt binary from inside an installed package. The arm64
+    # Checks installed manager declarations and runs the host-arch (x64)
+    # srt-win binary from inside an installed package. The arm64
     # binary and seccomp binaries are not exercised here — the
     # publish job's tarball-contents check covers their presence.
     name: Verify package (Windows)
@@ -101,9 +101,14 @@ jobs:
           $pkg = (Get-ChildItem *.tgz).FullName
           $tmp = Join-Path $env:RUNNER_TEMP "pkg-verify"
           New-Item -ItemType Directory -Force $tmp | Out-Null
+          $tsc = (Resolve-Path 'node_modules/typescript/bin/tsc').Path
+          $fixture = 'test/fixtures/sandbox-manager-package-types.mts.txt'
+          Copy-Item $fixture (Join-Path $tmp 'manager-types.mts')
           Push-Location $tmp
           npm init -y | Out-Null
           npm install $pkg
+          node $tsc --noEmit --strict --skipLibCheck --target ES2022 `
+            --module NodeNext manager-types.mts
           # Package is ESM-only ("type":"module"); use dynamic import().
           # End-to-end: getSrtWinPath() from the installed package resolves
           # vendor/srt-win/<arch>/srt-win.exe under node_modules and runs it.
@@ -194,6 +199,18 @@ jobs:
           done
           if grep -qE '^package/vendor/(srt-win-src|seccomp-src)/' <<<"$LIST"; then
             echo "::error::source dirs leaked into tarball"; exit 1
+          fi
+          if grep -q '^package/test/' <<<"$LIST" ||
+            grep -q 'linux-filesystem-diagnostics' <<<"$LIST" ||
+            grep -q 'apply-seccomp-diagnostics-v1' <<<"$LIST"; then
+            echo "::error::Linux diagnostics fixtures leaked into tarball"
+            exit 1
+          fi
+          if grep -Rq 'renderLinuxDiagnosticsFixture' dist ||
+            grep -Rq 'writeDiagnosticsHelper' dist ||
+            grep -Rq 'ManagerForDiagnosticsTesting' dist; then
+            echo "::error::Linux diagnostics activation code present in dist"
+            exit 1
           fi
           if grep -q '^package/dist/vendor/' <<<"$LIST"; then
             echo "::error::dist/vendor/ duplicated in tarball"; exit 1

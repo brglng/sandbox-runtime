@@ -340,11 +340,11 @@ Uses an **allow-only pattern** - all network access is denied by default.
 
 **Unix Socket Settings** (platform-specific behavior):
 
-| Setting                        | macOS                     | Linux                                    |
-| ------------------------------ | ------------------------- | ---------------------------------------- |
-| `allowUnixSockets: string[]`   | Allowlist of socket subtrees | _Ignored_ (seccomp can't filter by path) |
-| `allowUnixSocketPaths: string[]` | Allowlist of exact absolute socket paths | Rejected |
-| `allowAllUnixSockets: boolean` | Allow all sockets         | Disable seccomp blocking                 |
+| Setting                          | macOS                                    | Linux                                    |
+| -------------------------------- | ---------------------------------------- | ---------------------------------------- |
+| `allowUnixSockets: string[]`     | Allowlist of socket subtrees             | _Ignored_ (seccomp can't filter by path) |
+| `allowUnixSocketPaths: string[]` | Allowlist of exact absolute socket paths | Rejected                                 |
+| `allowAllUnixSockets: boolean`   | Allow all sockets                        | Disable seccomp blocking                 |
 
 Unix sockets are **blocked by default** on both platforms.
 
@@ -734,6 +734,97 @@ strace -f -e trace=open,openat,stat,access srt <your-command> 2>&1 | grep EPERM
 strace -f -e trace=network srt <your-command> 2>&1 | grep EPERM
 ```
 
+#### macOS exact regular-file read grants (library)
+
+In `filesystem.macOSExactFilesystem`, set `regularFileReadGrants: [path]`
+for approved reads at specific paths. Check that the package exports
+`checkMacOSRegularFileReadGrantSupport` and that awaiting it returns `true`
+before offering a grant. The runtime runs benign Seatbelt controls once per
+process and refuses to wrap with a nonempty list if enforcement cannot be
+verified. This capability is macOS-only.
+
+Each grant opts its path into subtree read and write denial, with a literal
+exception for read data and metadata only while that path denotes a regular
+file. This does not grant writes, descendant reads, or any additional access to
+siblings or ancestors. The grant is path-based, not an inode or content pin.
+Provide existing canonical absolute regular files, without symlink or hard-link
+aliases, and keep hard-denied paths in `denyRead`/`denyWrite`. A grant may not
+overlap a hard deny or an existing `allowReadFiles` exception. The legacy
+`allowReadFiles` behavior and ordinary filesystem defaults are unchanged.
+
+For example, within an otherwise allowed workspace, an unapproved file can be
+listed in `denyRead`. After approval for **that same file**, move only its soft
+restriction into `regularFileReadGrants`. Never remove an enclosing hard deny
+to grant a file.
+
+#### Advisory per-invocation filesystem diagnostics (library)
+
+Feature-detect `supportsInvocationFilesystemDiagnostics === true` on the package
+exports. That flag means the API exists, not that a given host can collect data.
+
+- `manager.wrapWithSandboxDiagnostics(command, binShell?, customConfig?, abortSignal?)`
+  uses the existing combined sandbox and the same initialization requirements.
+- `manager.wrapWithFilesystemOnlyDiagnostics(command, binShell, filesystem, abortSignal?)`
+  uses the existing filesystem-only sandbox. Use an uninitialized manager; this
+  does not start a network proxy.
+
+Both return `Promise<SandboxCommandWithDiagnostics>`, containing the wrapped
+`command` and a `diagnostics` handle. Call `await diagnostics.finish()` after the
+wrapped child exits, or `diagnostics.cancel()` on spawn failure or abandonment.
+An abort signal or manager reset discards pending results. Keep using
+`manager.cleanupAfterCommand()` as with the string-only helpers.
+
+`diagnostics.availability` is `enabled` when collection is configured and
+`unavailable` when it cannot be used or has been discarded. It can change as the
+observer starts or stops. A result of `[]` never proves that access was allowed.
+Results are read-only, deduplicated by path and access, and capped at 64 absolute
+paths of at most 4096 bytes each. No shell output is interpreted.
+
+- **macOS**: `{ path, access: 'read' | 'write', quality: 'kernel-denial' }`
+  denotes a recognized Seatbelt log record bearing the invocation's opaque tag.
+  Missing, delayed, private, and unrecognized records are omitted.
+- **Linux**: Public managers currently return `availability: 'unavailable'`
+  without changing the launch or opening any report channel. The internal
+  native tests exercise the experimental trusted x64/arm64 implementation.
+  Its `{ path, access: 'write', quality: 'possible-blocked-write' }` records
+  describe racy write _attempts_, not kernel denials or syscall results.
+  Successful writes can appear in the list. Do not enable the experimental
+  path for consumers before native verification.
+
+The two diagnostic qualities are advisory. Neither grants permissions or
+should be used to authorize or replay an operation. The scoped collector and
+legacy violation store are separate: an invocation configured for scoped
+collection does not also feed the legacy observer. String-only wrappers and
+invocations that fall back before configuring scoped collection retain legacy
+behavior.
+
+**Local verification (no publishing or version change):**
+
+```sh
+npm ci
+npm run typecheck
+npx --yes bun test test/sandbox/filesystem-diagnostics.test.ts test/sandbox/trusted-linux-launcher.test.ts
+npm run clean && npm run build
+npm pack --dry-run
+out=$(mktemp -d)
+npm pack --pack-destination "$out"
+tar -tf "$out/brglng-sandbox-runtime-0.0.84.tgz" > "$out/contents.txt"
+grep 'macos-filesystem-diagnostics' "$out/contents.txt"
+! grep -E '^package/test/|linux-filesystem-diagnostics|apply-seccomp-diagnostics-v1' "$out/contents.txt"
+```
+
+On a Linux x64/arm64 host with working unprivileged user/PID namespaces, install
+`bubblewrap`, `socat`, `python3`, `gcc`, and `libseccomp-dev` (Ubuntu package
+names). Build the experiment only in a working checkout with
+`npx --yes bun vendor/seccomp/build.ts --diagnostics-test`. The experimental
+helper and its launch fixture stay under `test/sandbox/fixtures/`, outside the
+package. On that Linux host or on a macOS host with functional Seatbelt and
+system log access, run the benign live checks:
+
+```sh
+SRT_VERIFY_FILESYSTEM_DIAGNOSTICS=1 npx --yes bun test test/sandbox/filesystem-diagnostics-live.test.ts
+```
+
 ### Advanced: Bring Your Own Proxy
 
 For more sophisticated network filtering, you can configure the sandbox to use your own proxy instead of the built-in ones. This enables:
@@ -763,7 +854,7 @@ Users should be aware of potential risks that come from allowing broad domains l
 
 - Privilege Escalation via Unix Sockets: The `allowUnixSockets` configuration can inadvertently grant access to powerful system services that could lead to sandbox bypasses. For example, if it is used to allow access to `/var/run/docker.sock` this would effectively grant access to the host system through exploiting the docker socket. Users are encouraged to carefully consider any unix sockets that they allow through the sandbox.
 - Filesystem Permission Escalation: Overly broad filesystem write permissions can enable privilege escalation attacks. Allowing writes to directories containing executables in `$PATH`, system configuration directories, or user shell configuration files (`.bashrc`, `.zshrc`) can lead to code execution in different security contexts when other users or system processes access these files.
-<<<<<<< HEAD
+  <<<<<<< HEAD
 - Linux Sandbox Strength: The Linux implementation provides strong filesystem and network isolation but includes an `enableWeakerNestedSandbox` mode that enables it to work inside of Docker environments without privileged namespaces. This option considerably weakens security and should only be used in cases where additional isolation is otherwise enforced.
 - Apple Events (macOS): The `allowAppleEvents` option re-enables sending Apple Events and Launch Services open requests (`(allow appleevent-send)`, `(allow lsopen)`, and mach-lookups for `com.apple.coreservices.appleevents`, `com.apple.CoreServices.coreservicesd`, and `com.apple.coreservices.quarantine-resolver`), which `open`, `osascript`, and URL-opening helpers require. With these allowed, a sandboxed command can launch arbitrary applications with no user prompt, and launched applications run outside the sandbox entirely — so this option removes code-execution isolation, not just weakens it. Scripting already-running applications via Apple Events is additionally gated by macOS TCC automation consent, but launching via `open` is not. Only enable this when commands inside the sandbox genuinely need to open URLs or applications.
 - Weaker Network Isolation (macOS): The `enableWeakerNetworkIsolation` option re-enables access to `com.apple.trustd.agent` and `com.apple.SystemConfiguration.configd`. The former is needed for Go programs to verify TLS certificates via the macOS Security framework; the latter is needed for Rust/Go programs (e.g. `uv`, `cargo`) that query system proxy/network configuration on startup. This opens a potential data exfiltration vector through the trustd service and exposes read-only host network configuration (proxy settings, DNS servers) through configd. Only enable when needed.

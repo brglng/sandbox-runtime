@@ -282,7 +282,9 @@ static int send_fd(int sock, int fd) {
     c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
     c->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(c), &fd, sizeof(int));
-    return sendmsg(sock, &msg, 0) < 0 ? -1 : 0;
+    ssize_t sent;
+    do { sent = sendmsg(sock, &msg, MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
+    return sent == 1 ? 0 : -1;
 }
 
 /* Receive at most one fd. Returns the fd, or -1 if the peer sent no fd or
@@ -294,7 +296,8 @@ static int recv_fd(int sock) {
     struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
                           .msg_control = u.ctl, .msg_controllen = sizeof(u.ctl) };
-    ssize_t r = recvmsg(sock, &msg, 0);
+    ssize_t r;
+    do { r = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC); } while (r < 0 && errno == EINTR);
     if (r <= 0) return -1;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
@@ -305,6 +308,26 @@ static int recv_fd(int sock) {
     }
     return -1;
 }
+
+#ifdef SRT_DIAGNOSTICS_V1
+/* Prove fd transfer and receiver readiness before any filter is installed.
+ * Both peers are single-threaded; the receiver closes the test fd before ACK,
+ * so the listener handoff has the same available descriptor slot. */
+static int verify_observer_peer(int sock, int sender) {
+    char marker;
+    ssize_t n;
+    if (sender) {
+        if (send_fd(sock, sock) < 0) return -1;
+        do { n = read(sock, &marker, 1); } while (n < 0 && errno == EINTR);
+        return n == 1 && marker == 'R' ? 0 : -1;
+    }
+    int test = recv_fd(sock);
+    if (test < 0) return -1;
+    close(test);
+    do { n = send(sock, "R", 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    return n == 1 ? 0 : -1;
+}
+#endif
 
 /* Called in the WORKER after PR_SET_NO_NEW_PRIVS. Installs the USER_NOTIF
  * filter and ships the listener fd to the outer stub over the pre-fork
@@ -321,6 +344,12 @@ static int recv_fd(int sock) {
  * post-filter to keep this set closed. */
 static void install_observe_filter(int sp_fd) {
     if (sp_fd < 0) return;
+#ifdef SRT_DIAGNOSTICS_V1
+    if (verify_observer_peer(sp_fd, 1) < 0) {
+        close(sp_fd);
+        return;
+    }
+#endif
 
     /* The supervisor replies with SECCOMP_USER_NOTIF_FLAG_CONTINUE, which
      * kernels older than 5.5 reject with EINVAL *without* completing the
@@ -384,7 +413,8 @@ static ssize_t read_remote_bytes(pid_t pid, unsigned long addr, char *dst, size_
     return process_vm_readv(pid, &local, 1, &remote, 1, 0);
 }
 
-static ssize_t read_remote_cstr(pid_t pid, unsigned long addr, char *dst, size_t cap) {
+static ssize_t read_remote_cstr(pid_t pid, unsigned long addr, char *dst, size_t cap,
+                                int require_nul) {
     ssize_t r = read_remote_bytes(pid, addr, dst, cap);
     if (r < 0 && errno == EFAULT) {
         /* String may sit at the tail of a mapping. */
@@ -394,7 +424,7 @@ static ssize_t read_remote_cstr(pid_t pid, unsigned long addr, char *dst, size_t
     }
     if (r <= 0) return -1;
     char *nul = memchr(dst, '\0', (size_t)r);
-    return nul ? (nul - dst) : r;
+    return nul ? (nul - dst) : (require_nul ? -1 : r);
 }
 
 /* Resolve a relative path against the tracee's cwd or dirfd via the /proc
@@ -441,13 +471,23 @@ static size_t resolve_relative(int host_proc_fd, pid_t pid,
 }
 
 static void emit_event(int out, const struct observe_call *oc, int nr, pid_t pid,
-                       const char *path, size_t pathlen, const char *enc) {
+                       const char *path, size_t pathlen, const char *enc, const char *tag) {
     if (out < 0) return;
+    if (tag) {
+        if (pathlen > OBS_PATH_MAX) return;
+        for (size_t i = 0; i < pathlen; i++) {
+            unsigned char byte = (unsigned char)path[i];
+            if (byte < 0x20 || byte == 0x7f) return;
+        }
+    }
     char esc[OBS_LINE_CAP];
     json_escape_into(esc, sizeof(esc), path, pathlen);
     char line[OBS_LINE_CAP + 512];
     int n;
-    if (enc && *enc) {
+    if (tag) {
+        n = snprintf(line, sizeof(line),
+                     "{\"invocation\":\"%s\",\"path\":\"%s\"}\n", tag, esc);
+    } else if (enc && *enc) {
         n = snprintf(line, sizeof(line),
                      "{\"nr\":%d,\"syscall\":\"%s\",\"pid\":%d,\"path\":\"%s\","
                      "\"encodedCommand\":\"%s\"}\n",
@@ -485,19 +525,46 @@ static int connect_observe_sock(const char *path) {
 /* Service the notify fd until the inner-init child exits. Runs in the OUTER
  * STUB, which never installed either seccomp filter. Always replies CONTINUE,
  * even when out_sock < 0, so a missing listener never wedges the workload. */
-static void supervise(pid_t child, int notify_fd, int out_sock,
-                      const char *enc, int host_proc_fd) {
-    struct seccomp_notif_sizes sz;
-    if (syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sz) < 0) {
-        sz.seccomp_notif = sizeof(struct seccomp_notif);
-        sz.seccomp_notif_resp = sizeof(struct seccomp_notif_resp);
+struct observe_responder {
+    struct seccomp_notif_sizes sizes;
+    struct seccomp_notif *req;
+    struct seccomp_notif_resp *resp;
+    char *pbuf;
+    char *fbuf1;
+    char *fbuf2;
+};
+
+static void free_responder(struct observe_responder *r) {
+    free(r->req); free(r->resp); free(r->pbuf); free(r->fbuf1); free(r->fbuf2);
+}
+
+static int prepare_responder(struct observe_responder *r) {
+    if (syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &r->sizes) < 0) {
+#ifdef SRT_DIAGNOSTICS_V1
+        return -1;
+#else
+        r->sizes.seccomp_notif = sizeof(*r->req);
+        r->sizes.seccomp_notif_resp = sizeof(*r->resp);
+#endif
     }
-    struct seccomp_notif *req = calloc(1, sz.seccomp_notif);
-    struct seccomp_notif_resp *resp = calloc(1, sz.seccomp_notif_resp);
-    char *pbuf = malloc(OBS_PATH_MAX);
-    char *fbuf1 = malloc(OBS_PATH_MAX * 2);
-    char *fbuf2 = malloc(OBS_PATH_MAX * 2);
-    if (!req || !resp || !pbuf || !fbuf1 || !fbuf2) return;
+    if (r->sizes.seccomp_notif < sizeof(*r->req) ||
+        r->sizes.seccomp_notif_resp < sizeof(*r->resp)) return -1;
+    r->req = calloc(1, r->sizes.seccomp_notif);
+    r->resp = calloc(1, r->sizes.seccomp_notif_resp);
+    r->pbuf = malloc(OBS_PATH_MAX);
+    r->fbuf1 = malloc(OBS_PATH_MAX * 2);
+    r->fbuf2 = malloc(OBS_PATH_MAX * 2);
+    return r->req && r->resp && r->pbuf && r->fbuf1 && r->fbuf2 ? 0 : -1;
+}
+
+static void supervise(pid_t child, int notify_fd, int out_sock,
+                      const char *enc, int host_proc_fd, const char *tag,
+                      struct observe_responder *r) {
+    struct seccomp_notif *req = r->req;
+    struct seccomp_notif_resp *resp = r->resp;
+    char *pbuf = r->pbuf;
+    char *fbuf1 = r->fbuf1;
+    char *fbuf2 = r->fbuf2;
 
     int pidfd = (int)syscall(__NR_pidfd_open, child, 0);
 
@@ -507,12 +574,18 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
     nfds_t nfds = pidfd >= 0 ? 2 : 1;
     int tmo = pidfd >= 0 ? -1 : 200;
 
+    if (tag) {
+        char ready[80];
+        int n = snprintf(ready, sizeof(ready),
+                         "{\"invocation\":\"%s\",\"ready\":true}\n", tag);
+        (void)!send(out_sock, ready, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
     for (;;) {
         int pr = poll(pfds, nfds, tmo);
         if (pr < 0) { if (errno == EINTR) continue; break; }
 
         if (pfds[0].revents & POLLIN) {
-            memset(req, 0, sz.seccomp_notif);
+            memset(req, 0, r->sizes.seccomp_notif);
             if (ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_RECV, req) == 0) {
                 const struct observe_call *oc = find_observe_call(req->data.nr);
                 /* Capture while the caller is frozen (its memory, cwd and
@@ -526,10 +599,24 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
                     int dirfds[2] = { oc->dirfd_arg, oc->dirfd2_arg };
                     for (int k = 0; k < 2; k++) {
                         if (idxs[k] < 0) continue;
+                        if (tag && k == 0 &&
+                            (!strcmp(oc->name, "linkat") || !strcmp(oc->name, "link")))
+                            continue; /* The link source is not a written path. */
+#ifdef __NR_openat2
+                        if (tag && req->data.nr == __NR_openat2) {
+                            /* open_how starts with a u64 flags field; the snapshot is racy. */
+                            uint64_t flags;
+                            if (req->data.args[3] < sizeof(flags) ||
+                                read_remote_bytes(req->pid, req->data.args[2],
+                                                  (char *)&flags, sizeof(flags)) != sizeof(flags) ||
+                                !(flags & OBS_WRITE_MASK))
+                                continue;
+                        }
+#endif
                         char *out = k == 0 ? fbuf1 : fbuf2;
                         ssize_t l = read_remote_cstr(req->pid,
                                       (unsigned long)req->data.args[idxs[k]],
-                                      pbuf, OBS_PATH_MAX);
+                                      pbuf, OBS_PATH_MAX, tag != NULL);
                         if (l <= 0) continue;
                         if (pbuf[0] == '/') {
                             memcpy(out, pbuf, (size_t)l);
@@ -543,14 +630,17 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
                                      pbuf, (size_t)l, out, OBS_PATH_MAX * 2);
                     }
                 }
-                memset(resp, 0, sz.seccomp_notif_resp);
+                memset(resp, 0, r->sizes.seccomp_notif_resp);
                 resp->id = req->id;
                 resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-                (void)ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_SEND, resp);
+                int sent;
+                do { sent = ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_SEND, resp); }
+                while (sent < 0 && errno == EINTR);
+                if (tag && sent < 0) continue;
                 for (int k = 0; k < 2; k++) {
                     if (flen[k] > 0) {
                         emit_event(out_sock, oc, req->data.nr, req->pid,
-                                   k == 0 ? fbuf1 : fbuf2, flen[k], enc);
+                                   k == 0 ? fbuf1 : fbuf2, flen[k], enc, tag);
                     }
                 }
             } else if (errno != EINTR && errno != ENOENT) {
@@ -571,7 +661,6 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
     }
 
     if (pidfd >= 0) close(pidfd);
-    free(req); free(resp); free(pbuf); free(fbuf1); free(fbuf2);
 }
 
 static void die(const char *msg) {
@@ -657,6 +746,31 @@ static int reap_until(pid_t main_child) {
     }
 }
 
+#ifdef SRT_DIAGNOSTICS_V1
+static int start_bridges(const char *shell, const char *script, int report_fd) {
+    int ready[2];
+    if (pipe2(ready, O_CLOEXEC) < 0) return -1;
+    pid_t bridge = fork();
+    if (bridge == 0) {
+        if (report_fd >= 0) close(report_fd);
+        close(ready[0]);
+        if (dup2(ready[1], STDOUT_FILENO) < 0) _exit(1);
+        close(ready[1]);
+        execl(shell, shell, "-c", script, (char *)NULL);
+        _exit(1);
+    }
+    close(ready[1]);
+    char marker;
+    ssize_t n = -1;
+    if (bridge >= 0) {
+        do { n = read(ready[0], &marker, 1); } while (n < 0 && errno == EINTR);
+    }
+    close(ready[0]);
+    /* bwrap's PID namespace owns cleanup after the main process exits. */
+    return n == 1 && marker == 'R' ? 0 : -1;
+}
+#endif
+
 int main(int argc, char *argv[]) {
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <command> [args...]\n", argv[0]);
@@ -664,6 +778,41 @@ int main(int argc, char *argv[]) {
     }
 
     char **command_argv = &argv[1];
+    const char *diagnostics_tag = NULL;
+    int report_fd = -1;
+    int restrict_unix = 1;
+#ifdef SRT_DIAGNOSTICS_V1
+    /* Only the trusted bootstrap may invoke this ABI. No named endpoint, no
+     * environment opt-in, and no report fd or tag is inherited by the workload. */
+    if (argc < 5 || strlen(argv[2]) != 32 ||
+        strspn(argv[2], "0123456789abcdef") != 32 ||
+        (strcmp(argv[1], "restrict-unix") && strcmp(argv[1], "observe-only")))
+        return 1;
+    restrict_unix = !strcmp(argv[1], "restrict-unix");
+    int separator = 3;
+    if (restrict_unix && argc >= 8 && !strcmp(argv[3], "--bridge")) separator = 6;
+    if (strcmp(argv[separator], "--")) return 1;
+    command_argv = &argv[separator + 1];
+    report_fd = 4;
+    close(5); /* bwrap consumes the snapshot pipe before exec. */
+    struct sockaddr_storage peer;
+    socklen_t peer_len = sizeof(peer);
+    int sock_type;
+    socklen_t sock_type_len = sizeof(sock_type);
+    if (getpeername(report_fd, (struct sockaddr *)&peer, &peer_len) == 0 &&
+        peer.ss_family == AF_UNIX && peer_len == sizeof(sa_family_t) &&
+        getsockopt(report_fd, SOL_SOCKET, SO_TYPE, &sock_type, &sock_type_len) == 0 &&
+        sock_type == SOCK_STREAM &&
+        fcntl(report_fd, F_SETFD, FD_CLOEXEC) == 0 &&
+        /* In observe-only mode the workload shares our PID namespace. */
+        prctl(PR_SET_DUMPABLE, 0) == 0) {
+        diagnostics_tag = argv[2];
+    } else {
+        close(report_fd);
+        report_fd = -1;
+    }
+    if (separator == 6 && start_bridges(argv[4], argv[5], report_fd) < 0) return 1;
+#endif
 
     _Static_assert(sizeof(unix_block_bpf) % sizeof(struct sock_filter) == 0,
                    "BPF filter size must be a multiple of sock_filter");
@@ -673,14 +822,27 @@ int main(int argc, char *argv[]) {
     };
 
     /* ---- Optional observation: pre-fork setup --------------------------- */
+#ifdef SRT_DIAGNOSTICS_V1
+    const char *observe_sock = NULL;
+    const char *encoded_cmd = NULL;
+#else
     const char *observe_sock = getenv("SRT_OBSERVE_SOCK");
-    const char *encoded_cmd  = getenv("SRT_ENCODED_CMD");
+    const char *encoded_cmd = getenv("SRT_ENCODED_CMD");
+#endif
     int sp[2] = { -1, -1 };
-    if (observe_sock && *observe_sock && SRT_AUDIT_ARCH != 0) {
+    struct observe_responder responder = {0};
+#ifdef SRT_DIAGNOSTICS_V1
+    int responder_ready = diagnostics_tag && prepare_responder(&responder) == 0;
+#else
+    int responder_ready = observe_sock && *observe_sock;
+#endif
+    if (responder_ready && SRT_AUDIT_ARCH != 0) {
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0) {
             sp[0] = sp[1] = -1;   /* fail open */
         }
     }
+
+    if (sp[0] < 0) free_responder(&responder);
 
     /* ---- New PID + mount namespaces. Children (not us) enter the PID ns. ----
      *
@@ -702,11 +864,16 @@ int main(int argc, char *argv[]) {
      * for the new pid namespace lands in the mount namespace we are about
      * to unshare into (fork shares it), hiding host pids from the path
      * "/proc". Only used when observation is active; harmless otherwise. */
-    int host_proc_fd = observe_sock && *observe_sock
+    if (!restrict_unix && sp[0] < 0) {
+        if (report_fd >= 0) close(report_fd);
+        execvp(command_argv[0], command_argv);
+        die("apply-seccomp: execvp");
+    }
+    int host_proc_fd = sp[0] >= 0
         ? open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC)
         : -1;
 
-    if (unshare(CLONE_NEWPID | CLONE_NEWNS) < 0) {
+    if (restrict_unix && unshare(CLONE_NEWPID | CLONE_NEWNS) < 0) {
         if (errno != EPERM) {
             die("apply-seccomp: unshare(CLONE_NEWPID|CLONE_NEWNS)");
         }
@@ -735,6 +902,13 @@ int main(int argc, char *argv[]) {
 
     pid_t child = fork();
     if (child < 0) {
+        if (!restrict_unix) {
+            close(report_fd);
+            if (host_proc_fd >= 0) close(host_proc_fd);
+            close(sp[0]);
+            close(sp[1]);
+            execvp(command_argv[0], command_argv);
+        }
         die("apply-seccomp: fork");
     }
 
@@ -746,10 +920,14 @@ int main(int argc, char *argv[]) {
         install_forwarders(child);
 
         if (sp[0] >= 0) {
-            int notify_fd = recv_fd(sp[0]);
+            int notify_fd = -1;
+#ifdef SRT_DIAGNOSTICS_V1
+            if (verify_observer_peer(sp[0], 0) == 0)
+#endif
+                notify_fd = recv_fd(sp[0]);
             close(sp[0]);
             if (notify_fd >= 0) {
-                int out = connect_observe_sock(observe_sock);
+                int out = diagnostics_tag ? report_fd : connect_observe_sock(observe_sock);
                 if (out < 0) {
                     char buf[256];
                     int n = snprintf(buf, sizeof(buf),
@@ -765,12 +943,19 @@ int main(int argc, char *argv[]) {
                                     MSG_DONTWAIT | MSG_NOSIGNAL);
                     }
                 }
-                supervise(child, notify_fd, out, encoded_cmd, host_proc_fd);
-                if (out >= 0) close(out);
+#ifndef SRT_DIAGNOSTICS_V1
+                responder_ready = prepare_responder(&responder) == 0;
+#endif
+                if (responder_ready)
+                    supervise(child, notify_fd, out, encoded_cmd, host_proc_fd,
+                              diagnostics_tag, &responder);
+                if (out >= 0 && out != report_fd) close(out);
                 close(notify_fd);
             }
+            free_responder(&responder);
         }
 
+        if (report_fd >= 0) close(report_fd);
         int status;
         for (;;) {
             pid_t r = waitpid(child, &status, 0);
@@ -784,8 +969,20 @@ int main(int argc, char *argv[]) {
         _exit(WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
     }
 
-    /* Child side: drop the stub's socketpair end. */
+    if (sp[0] >= 0) free_responder(&responder);
+
+    /* Drop the report endpoint before any workload code or env is restored. */
+    if (report_fd >= 0) close(report_fd);
+    if (host_proc_fd >= 0) close(host_proc_fd);
     if (sp[0] >= 0) close(sp[0]);
+
+    if (!restrict_unix) {
+        /* bwrap already set NO_NEW_PRIVS. Do not add the Unix socket filter,
+         * remount /proc or create another isolation namespace in this mode. */
+        install_observe_filter(sp[1]);
+        execvp(command_argv[0], command_argv);
+        die("apply-seccomp: execvp");
+    }
 
     /* ================================================================
      * Inner init — PID 1 in the nested PID namespace.
@@ -833,8 +1030,10 @@ int main(int argc, char *argv[]) {
     }
 
     /* ---- Worker (inner PID 2): apply seccomp and exec. ---- */
+#ifndef SRT_DIAGNOSTICS_V1
     unsetenv("SRT_OBSERVE_SOCK");
     unsetenv("SRT_ENCODED_CMD");
+#endif
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
         die("apply-seccomp: prctl(PR_SET_NO_NEW_PRIVS)");
     }

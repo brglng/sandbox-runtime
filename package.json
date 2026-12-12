@@ -51,7 +51,8 @@
   },
   "files": [
     "dist",
-    "vendor/seccomp",
+    "vendor/seccomp/x64/apply-seccomp",
+    "vendor/seccomp/arm64/apply-seccomp",
     "vendor/srt-win",
     "README.md",
     "LICENSE"

@@ -1,0 +1,40 @@
+// Compile this fixture from a clean consumer of the installed tarball.
+import {
+  createSandboxManager,
+  createTrustedLinuxSandboxManager,
+  SandboxManager,
+  type ISandboxManager,
+  type ISandboxManagerWithDiagnostics,
+  type SandboxCommandWithDiagnostics,
+} from '@brglng/sandbox-runtime'
+
+type DiagnosticsMethods =
+  | 'wrapWithSandboxDiagnostics'
+  | 'wrapWithFilesystemOnlyDiagnostics'
+
+// An external structural implementation may still implement just the original API.
+declare const legacyImplementation: Omit<
+  ReturnType<typeof createSandboxManager>,
+  DiagnosticsMethods
+>
+const legacy: ISandboxManager = legacyImplementation
+void legacy.wrapWithSandbox(':')
+// @ts-expect-error The legacy structural contract does not guarantee diagnostics.
+void legacy.wrapWithSandboxDiagnostics(':')
+
+const builtIns: ISandboxManagerWithDiagnostics[] = [
+  createSandboxManager(),
+  createTrustedLinuxSandboxManager().manager,
+  SandboxManager,
+]
+for (const manager of builtIns) {
+  const combined: Promise<SandboxCommandWithDiagnostics> =
+    manager.wrapWithSandboxDiagnostics(':')
+  const filesystemOnly: Promise<SandboxCommandWithDiagnostics> =
+    manager.wrapWithFilesystemOnlyDiagnostics(':', '/bin/sh', {
+      allowWrite: [],
+      denyWrite: [],
+      denyRead: [],
+    })
+  void [combined, filesystemOnly]
+}
