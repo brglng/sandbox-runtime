@@ -109,29 +109,35 @@ if ($v.egress_probe -ne 'blocked') {
 }
 Write-Host 'V1 ok: wfp verify reports egress_probe=blocked'
 
-# Exec helper. Same .exit/.raw/.out shape as before. The broker
+# Exec helper. Keep stdout and stderr separate for the TCP probes. The broker
 # forwards exactly what it is told via --env (it does NOT enumerate
 # its own environment), so pass PATH/PATHEXT here — same overlay the
 # TS wrapper builds.
 #
 # Watchdog: the two-hop chain (broker → CPWLW runner → restricted
 # child) has no console; a hang anywhere inside it would otherwise
-# sit until the GHA job timeout. 30s is generous — every R-row
-# payload is sub-second. System.Diagnostics.Process (not the `&`
+# sit until the GHA job timeout. Keep the 30s cap even for probes with
+# their own connect deadline. System.Diagnostics.Process (not the `&`
 # call operator or Start-Process) so we get (a) WaitForExit with a
 # timeout and (b) per-element ArgumentList quoting that survives
 # PATH-with-spaces.
 function RExec {
-  param([string[]] $tail)
+  param([string[]] $tail, [switch] $quiet)
   $argv = @('exec',
             '--env', "PATH=$($env:PATH)",
-            '--env', "PATHEXT=$($env:PATHEXT)") + $tail
+            '--env', "PATHEXT=$($env:PATHEXT)")
+  if ($quiet) { $argv += '--quiet' }
+  $argv += $tail
   $psi = [System.Diagnostics.ProcessStartInfo]::new()
   $psi.FileName               = $Exe
   $psi.UseShellExecute        = $false
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError  = $true
-  $psi.Environment['SANDBOX_RUNTIME_WIN_DEBUG'] = '1'
+  if ($quiet) {
+    $null = $psi.Environment.Remove('SANDBOX_RUNTIME_WIN_DEBUG')
+  } else {
+    $psi.Environment['SANDBOX_RUNTIME_WIN_DEBUG'] = '1'
+  }
   foreach ($a in $argv) { $null = $psi.ArgumentList.Add($a) }
   $p  = [System.Diagnostics.Process]::Start($psi)
   # Drain both pipes concurrently so a full pipe buffer can't wedge
@@ -148,7 +154,9 @@ function RExec {
   $raw   = $so.Result + $se.Result
   $lines = $raw -split "`r?`n"
   $child = ($lines | Where-Object { $_ -notmatch '^srt-win:' }) -join "`n"
-  return [pscustomobject]@{ exit = $exit; raw = $raw; out = $child }
+  return [pscustomobject]@{
+    exit = $exit; raw = $raw; out = $child; stdout = $so.Result; stderr = $se.Result
+  }
 }
 
 # ── R1: child runs as srt-sandbox ───────────────────────────────
@@ -218,55 +226,50 @@ if ($r.exit -eq 0) {
 }
 Write-Host "R5 ok: outbound blocked for srt-sandbox (curl exit=$($r.exit))"
 
-# ── R5b: in-range loopback permitted ─────────────────────────────
-$inRangeR = Bind-Listener ($PortHi..($PortLo+5))
-$portInR  = $inRangeR.LocalEndpoint.Port
+# ── R5b/c: in-range loopback permitted, out-of-range blocked ────
+# Use a native TCP client built by the runner's existing Rust toolchain.
+# Keep it next to srt-win.exe so the child need not read the host's TEMP.
+$probeDir = [IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $Exe).Path)
+$loopbackProbe = Join-Path $probeDir "smoke-loopback-$([guid]::NewGuid()).exe"
 try {
-  # This row only needs a TCP handshake, not the NetTCPIP diagnostics
-  # module. Bound the connect separately from the broker watchdog.
-  $connect = @'
-$ErrorActionPreference = 'Stop'
-$client = [System.Net.Sockets.TcpClient]::new()
-try {
-  $pending = $client.ConnectAsync([System.Net.IPAddress]::Loopback, PORT)
-  if (-not $pending.Wait(5000)) { throw 'Loopback TCP connect timed out' }
-  Write-Output 'R5B-CONNECTED'
-} finally {
-  $client.Dispose()
-}
-'@
-  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(
-    $connect.Replace('PORT', [string]$portInR)))
-  $r = RExec @('--', $pwsh, '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
-  if ($r.exit -ne 0 -or $r.out.Trim() -cne 'R5B-CONNECTED') {
-    throw "R5b: loopback to in-range port $portInR did not succeed. raw: $($r.raw)"
-  }
-  Write-Host "R5b ok: in-range loopback permitted for srt-sandbox (port=$portInR)"
-} finally {
-  $inRangeR.Stop()
-}
+  & rustc --edition=2024 (Join-Path $PSScriptRoot 'smoke_loopback_probe.rs') -o $loopbackProbe
+  if ($LASTEXITCODE -ne 0) { throw "R5b/c: rustc exited $LASTEXITCODE" }
 
-# ── R5c: out-of-range loopback blocked ───────────────────────────
-$outRange = Bind-Listener (50000, 50001, 50002, 49999)
-$portOut  = $outRange.LocalEndpoint.Port
-try {
-  $r = RExec @('--', $pwsh, '-NoProfile', '-Command',
-    "(Test-NetConnection 127.0.0.1 -Port $portOut " +
-    "-WarningAction SilentlyContinue).TcpTestSucceeded")
-  if ($r.out -match '(?i)\bTrue\b') {
-    throw "R5c: loopback to out-of-range port $portOut succeeded. raw: $($r.raw)"
+  $inRangeR = Bind-Listener ($PortHi..($PortLo+5))
+  $portInR = $inRangeR.LocalEndpoint.Port
+  try {
+    $r = RExec -tail @('--', $loopbackProbe, "$portInR") -quiet
+    if ($r.exit -ne 0 -or $r.stdout.Trim() -cne 'CONNECTED' -or
+        $r.stderr.Trim() -or -not $inRangeR.Pending()) {
+      throw "R5b: loopback to in-range port $portInR did not succeed. exit=$($r.exit). raw: $($r.raw)"
+    }
+    Write-Host "R5b ok: in-range loopback permitted for srt-sandbox (port=$portInR)"
+  } finally {
+    $inRangeR.Stop()
   }
-  # Sanity: prove the listener was actually live (reachable from
-  # the unsandboxed broker), so a False isn't just "port closed".
-  $bs = (Test-NetConnection 127.0.0.1 -Port $portOut `
-         -WarningAction SilentlyContinue).TcpTestSucceeded
-  if (-not $bs) {
-    throw "R5c: broker-side connect to its own listener on " +
-          "$portOut failed — test invalid"
+
+  $outRange = Bind-Listener (50000, 50001, 50002, 49999)
+  $portOut = $outRange.LocalEndpoint.Port
+  try {
+    $r = RExec -tail @('--', $loopbackProbe, "$portOut") -quiet
+    if ($r.exit -ne 10 -or $r.stdout.Trim() -cne 'BLOCKED' -or
+        $r.stderr.Trim() -or $outRange.Pending()) {
+      throw "R5c: expected WSAEACCES for $portOut. exit=$($r.exit). raw: $($r.raw)"
+    }
+    # Same client, same listener, without the sandbox user filter.
+    $baseline = & $loopbackProbe "$portOut" 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or $baseline.Trim() -cne 'CONNECTED' -or
+        -not $outRange.Pending()) {
+      throw "R5c: broker-side connect to $portOut failed. exit=$LASTEXITCODE. raw: $baseline"
+    }
+    Write-Host "R5c ok: loopback to out-of-range port $portOut blocked"
+  } finally {
+    $outRange.Stop()
   }
-  Write-Host "R5c ok: loopback to out-of-range port $portOut blocked"
 } finally {
-  $outRange.Stop()
+  if (Test-Path -LiteralPath $loopbackProbe) {
+    Remove-Item -LiteralPath $loopbackProbe
+  }
 }
 
 # ── R6: child cannot read state.db (sandbox-runtime-users DENY) ──
