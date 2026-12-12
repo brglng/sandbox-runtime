@@ -1,9 +1,12 @@
 import { expect, test } from 'bun:test'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { performance } from 'node:perf_hooks'
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -35,51 +38,86 @@ async function run(
   const report = wrapped.linuxReport
   const shell = launch?.shell ?? '/bin/sh'
   const shellArgs = ['-c', `exec ${wrapped.command}`]
-  const child = spawn(
-    options.inheritedSeccomp ? '/usr/bin/python3' : shell,
-    options.inheritedSeccomp
-      ? ['-B', '-c', inheritSeccomp, shell, ...shellArgs]
-      : shellArgs,
-    {
-      cwd,
-      env: launch?.env,
-      timeout: options.observerFault ? 8_000 : undefined,
-      killSignal: 'SIGKILL',
-      stdio: [
-        'ignore',
-        options.observerFault ? 'pipe' : 'ignore',
-        options.observerFault ? 'pipe' : 'inherit',
-        ...(data ? ['pipe' as const] : []),
-        ...(report
-          ? [
-              options.reportMode === 'missing'
-                ? ('ignore' as const)
-                : ('pipe' as const),
-              'pipe' as const,
-            ]
-          : []),
-      ],
-    },
-  )
+  const fault = options.observerFault
+  // The combined sandbox has bridge descendants. Do not make the fault
+  // case's completion depend on when those descendants close output pipes.
+  const capture = fault
+    ? mkdtempSync(join(tmpdir(), 'srt-diag-output-'))
+    : undefined
+  const outputPaths = capture
+    ? ([join(capture, 'stdout'), join(capture, 'stderr')] as const)
+    : undefined
+  const outputFds: number[] = []
+  let child: ChildProcess | undefined
+  let watchdog: ReturnType<typeof setTimeout> | undefined
   let reportDropped = false
-  let stdout = ''
-  child.stdout?.on('data', chunk => {
-    stdout += String(chunk)
-  })
-  let stderr = ''
-  child.stderr?.on('data', chunk => {
-    stderr += String(chunk)
-  })
+  const started = performance.now()
   try {
+    for (const path of outputPaths ?? [])
+      outputFds.push(openSync(path, 'wx', 0o600))
+    // The source gate alone substitutes a linked fault fixture. Load it
+    // before spawning so a missing fixture cannot leave a child behind.
+    const faultHelper =
+      fault && report
+        ? readFileSync(
+            new URL(
+              `../../vendor/seccomp/${process.arch}/observer-readiness-test-${fault}`,
+              import.meta.url,
+            ),
+          )
+        : undefined
+    const subprocess = spawn(
+      options.inheritedSeccomp ? '/usr/bin/python3' : shell,
+      options.inheritedSeccomp
+        ? ['-B', '-c', inheritSeccomp, shell, ...shellArgs]
+        : shellArgs,
+      {
+        cwd,
+        env: launch?.env,
+        stdio: [
+          'ignore',
+          outputFds[0] ?? 'ignore',
+          outputFds[1] ?? 'inherit',
+          ...(data ? ['pipe' as const] : []),
+          ...(report
+            ? [
+                options.reportMode === 'missing'
+                  ? ('ignore' as const)
+                  : ('pipe' as const),
+                'pipe' as const,
+              ]
+            : []),
+        ],
+      },
+    )
+    child = subprocess
+    const exited = new Promise<number | null>((resolve, reject) => {
+      subprocess.once('error', reject)
+      // A fault helper's output goes to files, and finish() bounds report
+      // draining independently. Wait for the actual launcher's exit, not
+      // for close events on auxiliary descriptors owned by descendants.
+      subprocess.once(fault ? 'exit' : 'close', resolve)
+      if (fault)
+        watchdog = setTimeout(() => {
+          const stderr = outputPaths
+            ? readFileSync(outputPaths[1], 'utf8').trim()
+            : ''
+          reject(
+            new Error(
+              `observer fault ${fault}: launcher did not exit within 8s (${stderr || 'no stderr'})`,
+            ),
+          )
+        }, 8_000)
+    })
     if (data) {
-      const stream = child.stdio.at(3)
+      const stream = subprocess.stdio.at(3)
       if (!stream || !('writable' in stream))
         throw new Error('Missing workload pipe')
       stream.on('error', () => {})
       stream.end(data)
     }
     if (report) {
-      const stream = child.stdio[report.fd]
+      const stream = subprocess.stdio[report.fd]
       if (stream && 'readable' in stream) {
         report.attach(stream)
         if (options.reportMode === 'disconnect') {
@@ -89,33 +127,30 @@ async function run(
           })
         }
       }
-      const helper = child.stdio.at(report.helperFd)
+      const helper = subprocess.stdio.at(report.helperFd)
       if (!helper || !('writable' in helper))
         throw new Error('Missing helper pipe')
       helper.on('error', () => {})
-      if (options.observerFault) {
-        // Only the source CI gate substitutes this linked fault fixture. The
-        // package gate always writes the attested production helper bytes.
-        const binary = new URL(
-          `../../vendor/seccomp/${process.arch}/observer-readiness-test-${options.observerFault}`,
-          import.meta.url,
-        )
-        helper.end(readFileSync(binary))
-      } else report.writeHelper(helper)
+      if (faultHelper) helper.end(faultHelper)
+      else report.writeHelper(helper)
     }
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once('error', reject)
-      child.once('close', resolve)
-    })
+    const code = await exited
     return {
       code,
       entries: await wrapped.diagnostics?.finish(),
       reportDropped,
-      stdout,
-      stderr,
+      stdout: outputPaths ? readFileSync(outputPaths[0], 'utf8') : '',
+      stderr: outputPaths ? readFileSync(outputPaths[1], 'utf8') : '',
+      elapsedMs: performance.now() - started,
     }
   } finally {
+    clearTimeout(watchdog)
+    if (child && child.exitCode === null && child.signalCode === null)
+      child.kill('SIGKILL')
+    child?.stdio.forEach(stream => stream?.destroy())
     wrapped.diagnostics?.cancel()
+    for (const fd of outputFds) closeSync(fd)
+    if (capture) rmSync(capture, { recursive: true, force: true })
   }
 }
 
@@ -260,6 +295,7 @@ else: raise SystemExit(48)' || exit 48; `
               fallback.code,
               `confined fallback before watchdog (${fault})`,
             ).toBe(31)
+            expect(fallback.elapsedMs).toBeLessThan(8_000)
             expect(fallback.entries).toEqual([])
             expect(failedProbe.diagnostics.availability).toBe('unavailable')
             expect(readFileSync(marker, 'utf8')).toBe('once\n')
@@ -278,6 +314,7 @@ else: raise SystemExit(48)' || exit 48; `
             'test: rejected committed observer reply',
           )
           expect(teardown.code, 'fatal teardown before watchdog').toBe(125)
+          expect(teardown.elapsedMs).toBeLessThan(8_000)
           expect(teardown.stdout).toBe('entered\n')
         }
         expect(existsSync(join(dirs[0]!, 'target'))).toBe(false)
