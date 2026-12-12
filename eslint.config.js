@@ -24,6 +24,7 @@ export default [
             'test/utils/which-node-test.mjs',
             'vendor/build-common.ts',
             'vendor/seccomp/build.ts',
+            'vendor/seccomp/copy-diagnostics-manifests.mjs',
             'vendor/srt-win/build.ts',
           ],
         },

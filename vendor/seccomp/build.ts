@@ -1,8 +1,9 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { run, setup } from '../build-common.js'
 
-const { SRC, OUT } = setup({
+const { SRC, OUT, arch } = setup({
   importMetaUrl: import.meta.url,
   requirePlatform: 'linux',
   srcDirName: 'seccomp-src',
@@ -54,7 +55,11 @@ writeFileSync(
     '#endif\n',
 )
 
-function buildHelper(output: string, extra: string[] = []) {
+function buildHelper(
+  output: string,
+  extra: string[] = [],
+  libraries: string[] = [],
+) {
   run([
     'gcc',
     ...cflags,
@@ -64,18 +69,40 @@ function buildHelper(output: string, extra: string[] = []) {
     '-o',
     output,
     join(SRC, 'apply-seccomp.c'),
+    ...libraries,
   ])
   run(['strip', output])
   console.log('built ' + output)
 }
 
 buildHelper(join(OUT, 'apply-seccomp'))
-if (process.argv.includes('--diagnostics-test')) {
-  // Keep native test artifacts outside vendor/seccomp, which npm packages.
-  const testOut = join(SRC, '../../test/sandbox/fixtures/.native')
-  mkdirSync(testOut, { recursive: true })
-  buildHelper(join(testOut, 'apply-seccomp-diagnostics-v1'), [
-    '-DSRT_DIAGNOSTICS_V1',
-  ])
+const diagnosticsHelper = join(OUT, 'apply-seccomp-fs-diagnostics')
+const observerFlags = ['-DSRT_INVOCATION_FS_DIAGNOSTICS']
+// Older glibc's static link resolves POSIX timers from librt.
+const observerLibraries = ['-lrt']
+buildHelper(diagnosticsHelper, observerFlags, observerLibraries)
+writeFileSync(
+  join(OUT, 'filesystem-diagnostics-helper.json'),
+  JSON.stringify({
+    abi: 'srt-invocation-fs-diagnostics-v1',
+    arch,
+    sha256: createHash('sha256')
+      .update(readFileSync(diagnosticsHelper))
+      .digest('hex'),
+  }) + '\n',
+)
+if (process.argv.includes('--observer-readiness-test')) {
+  for (const fault of ['reject', 'deadline', 'committed']) {
+    buildHelper(
+      join(OUT, `observer-readiness-test-${fault}`),
+      [
+        ...observerFlags,
+        `-DSRT_TEST_${fault.toUpperCase()}`,
+        '-Wl,--wrap=ioctl',
+        join(SRC, '../../test/sandbox/fixtures/linux-observer-readiness.c'),
+      ],
+      observerLibraries,
+    )
+  }
 }
 rmSync(header)

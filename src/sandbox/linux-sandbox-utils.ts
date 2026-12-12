@@ -19,6 +19,7 @@ import type {
 } from './sandbox-schemas.js'
 import { getApplySeccompBinaryPath } from './generate-seccomp-filter.js'
 import type { SeccompConfig } from './sandbox-config.js'
+import { linuxFilesystemHelperFd } from './linux-filesystem-diagnostics.js'
 import type { TrustedLinuxLauncher } from './trusted-linux-launcher.js'
 import {
   linuxWorkloadDataFd,
@@ -72,6 +73,7 @@ export interface LinuxSandboxParams {
   /** Absolute path to the socat binary (default: resolve "socat" via PATH) */
   socatPath?: string
   trustedLauncher?: TrustedLinuxLauncher
+  openFilesystemDiagnostics?: () => string | undefined
   /** Filesystem unix socket bound by the Linux violation monitor. When set,
    *  the socket is bind-mounted into the sandbox and apply-seccomp is told
    *  (via SRT_OBSERVE_SOCK) to install a USER_NOTIF observation filter and
@@ -1510,6 +1512,7 @@ export async function wrapCommandWithSandboxLinux(
     socatPath,
     trustedLauncher,
     observeSocketPath,
+    openFilesystemDiagnostics,
   } = params
   trustedLauncher?.assertUnchanged()
   if (trustedLauncher?.workloadData)
@@ -1600,10 +1603,16 @@ export async function wrapCommandWithSandboxLinux(
       )
     }
 
+    // ========== FILESYSTEM DIAGNOSTICS (best-effort) ==========
+    const diagnosticTag =
+      trustedLauncher && hasWriteRestrictions && !enableWeakerNestedSandbox
+        ? openFilesystemDiagnostics?.()
+        : undefined
+
     // ========== VIOLATION OBSERVATION (best-effort) ==========
     // Only meaningful when apply-seccomp will run — it is the binary that
     // installs the USER_NOTIF filter and ships the listener fd.
-    if (observeSocketPath && applySeccompPrefix) {
+    if (!diagnosticTag && observeSocketPath && applySeccompPrefix) {
       if (fs.existsSync(observeSocketPath)) {
         bwrapArgs.push('--bind', observeSocketPath, observeSocketPath)
         // Observation metadata belongs only to apply-seccomp in trusted mode.
@@ -1797,7 +1806,39 @@ export async function wrapCommandWithSandboxLinux(
         '-c',
         command,
       ]
-      if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
+      if (diagnosticTag) {
+        // Copy the packaged executable into the sandbox's private /dev. The
+        // workload never runs from a writable host helper path or inherits
+        // the observer endpoint. Both launch modes keep their original policy.
+        const helper = `/dev/.srt-fs-diagnostics-${diagnosticTag}`
+        const bridge =
+          needsNetworkRestriction && httpSocketPath && socksSocketPath
+            ? [
+                '--bridge',
+                trustedLauncher.shell,
+                trustedLinuxBridgeScript(
+                  trustedLauncher.socatPath,
+                  httpSocketPath,
+                  socksSocketPath,
+                  'printf R; wait',
+                ),
+              ]
+            : []
+        bwrapArgs.push(
+          '--perms',
+          '0500',
+          '--ro-bind-data',
+          String(linuxFilesystemHelperFd),
+          helper,
+          '--',
+          helper,
+          applySeccompPrefix ? 'restrict-unix' : 'observe-only',
+          diagnosticTag,
+          ...bridge,
+          '--',
+          ...restore,
+        )
+      } else if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
         const filtered = `${trustedSeccompEnvironment}${applySeccompPrefix}${quote(restore)}`
         bwrapArgs.push(
           '--',

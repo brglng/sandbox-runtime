@@ -4,99 +4,177 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-  createSandboxManager,
-  type SandboxCommandWithDiagnostics,
-} from '../../src/index.js'
-import { createTrustedLinuxDiagnosticsFixture } from './fixtures/linux-filesystem-diagnostics.js'
+import type * as Runtime from '../../src/index.js'
+import type { SandboxCommandWithDiagnostics } from '../../src/index.js'
 
 const enabled = process.env.SRT_VERIFY_FILESYSTEM_DIAGNOSTICS === '1'
+const runtime: typeof Runtime | undefined = enabled
+  ? await import(
+      process.env.SRT_FILESYSTEM_DIAGNOSTICS_PACKAGE ?? '../../dist/index.js'
+    )
+  : undefined
 
 async function run(
-  wrapped: SandboxCommandWithDiagnostics,
+  wrapped: Pick<SandboxCommandWithDiagnostics, 'command' | 'linuxReport'> &
+    Partial<Pick<SandboxCommandWithDiagnostics, 'diagnostics'>>,
   cwd: string,
-  launch?: ReturnType<typeof createTrustedLinuxDiagnosticsFixture>,
-  dropReport = false,
+  launch?: ReturnType<typeof Runtime.createTrustedLinuxSandboxManager>,
+  options: {
+    reportMode?: 'disconnect' | 'missing'
+    observerFault?: 'reject' | 'deadline' | 'committed'
+    inheritedSeccomp?: boolean
+  } = {},
 ) {
   const data = launch?.takeWorkloadData()
   const report = wrapped.linuxReport
+  const shell = launch?.shell ?? '/bin/sh'
+  const shellArgs = ['-c', `exec ${wrapped.command}`]
   const child = spawn(
-    launch?.shell ?? '/bin/sh',
-    ['-c', `exec ${wrapped.command}`],
+    options.inheritedSeccomp ? '/usr/bin/python3' : shell,
+    options.inheritedSeccomp
+      ? ['-B', '-c', inheritSeccomp, shell, ...shellArgs]
+      : shellArgs,
     {
       cwd,
       env: launch?.env,
+      timeout: options.observerFault ? 8_000 : undefined,
+      killSignal: 'SIGKILL',
       stdio: [
         'ignore',
-        'ignore',
-        'inherit',
+        options.observerFault ? 'pipe' : 'ignore',
+        options.observerFault ? 'pipe' : 'inherit',
         ...(data ? ['pipe' as const] : []),
-        ...(report ? ['pipe' as const, 'pipe' as const] : []),
+        ...(report
+          ? [
+              options.reportMode === 'missing'
+                ? ('ignore' as const)
+                : ('pipe' as const),
+              'pipe' as const,
+            ]
+          : []),
       ],
     },
   )
   let reportDropped = false
+  let stdout = ''
+  child.stdout?.on('data', chunk => {
+    stdout += String(chunk)
+  })
+  let stderr = ''
+  child.stderr?.on('data', chunk => {
+    stderr += String(chunk)
+  })
   try {
     if (data) {
-      child.stdio[3]!.on('error', () => {})
-      child.stdio[3]!.end(data)
+      const stream = child.stdio.at(3)
+      if (!stream || !('writable' in stream))
+        throw new Error('Missing workload pipe')
+      stream.on('error', () => {})
+      stream.end(data)
     }
     if (report) {
-      const stream = child.stdio[report.fd]!
-      report.attach(stream)
-      if (dropReport) {
-        stream.once('data', () => {
-          reportDropped = true
-          stream.destroy()
-        })
+      const stream = child.stdio[report.fd]
+      if (stream && 'readable' in stream) {
+        report.attach(stream)
+        if (options.reportMode === 'disconnect') {
+          stream.once('data', () => {
+            reportDropped = true
+            stream.destroy()
+          })
+        }
       }
-      const helper = child.stdio[report.helperFd]!
+      const helper = child.stdio.at(report.helperFd)
+      if (!helper || !('writable' in helper))
+        throw new Error('Missing helper pipe')
       helper.on('error', () => {})
-      report.writeHelper(helper)
+      if (options.observerFault) {
+        // Only the source CI gate substitutes this linked fault fixture. The
+        // package gate always writes the attested production helper bytes.
+        const binary = new URL(
+          `../../vendor/seccomp/${process.arch}/observer-readiness-test-${options.observerFault}`,
+          import.meta.url,
+        )
+        helper.end(readFileSync(binary))
+      } else report.writeHelper(helper)
     }
     const code = await new Promise<number | null>((resolve, reject) => {
       child.once('error', reject)
       child.once('close', resolve)
     })
-    return { code, entries: await wrapped.diagnostics.finish(), reportDropped }
+    return {
+      code,
+      entries: await wrapped.diagnostics?.finish(),
+      reportDropped,
+      stdout,
+      stderr,
+    }
   } finally {
-    wrapped.diagnostics.cancel()
+    wrapped.diagnostics?.cancel()
   }
 }
+
+// A harmless existing seccomp filter is enough to make observation ineligible.
+// Stacking this allow-only fixture does not remove any inherited restriction.
+const inheritSeccomp = `
+import ctypes as c, os, sys
+class Filter(c.Structure):
+    _fields_ = [("code", c.c_ushort), ("jt", c.c_ubyte), ("jf", c.c_ubyte), ("k", c.c_uint)]
+class Prog(c.Structure):
+    _fields_ = [("len", c.c_ushort), ("filter", c.POINTER(Filter))]
+libc = c.CDLL(None, use_errno=True)
+prog = Prog(1, c.pointer(Filter(6, 0, 0, 0x7fff0000)))
+for result in (libc.prctl(38, 1, 0, 0, 0), libc.prctl(22, 2, c.byref(prog), 0, 0)):
+    if result != 0: raise OSError(c.get_errno(), "could not install test seccomp filter")
+os.execv(sys.argv[1], sys.argv[1:])
+`
 
 for (const network of [false, true]) {
   test.skipIf(!enabled || process.platform !== 'linux')(
     `live Linux trusted diagnostics (network=${network}) preserve policy and isolate identical commands`,
     async () => {
-      const launch = createTrustedLinuxDiagnosticsFixture()
+      expect(
+        readFileSync('/proc/self/status', 'utf8'),
+        'the native positive gate requires inherited seccomp mode 0; use a capable host without modifying its filters',
+      ).toMatch(/^Seccomp:\s+0$/m)
+      const launch = runtime!.createTrustedLinuxSandboxManager()
       const { manager } = launch
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'srt-diag-linux-')))
       const dirs = ['a', 'b'].map(name => join(root, name))
       dirs.forEach(dir => mkdirSync(dir))
-      const filesystem = { allowWrite: [], denyWrite: [root], denyRead: [] }
+      const output = realpathSync(
+        mkdtempSync(join(tmpdir(), 'srt-diag-output-')),
+      )
+      const filesystem = {
+        allowWrite: [output],
+        denyWrite: [root],
+        denyRead: [],
+      }
       // The report FD must not be inherited. Unix socket creation is allowed
       // only in filesystem-only mode, while both deny writes to the fixture.
       const socketProbe = `/usr/bin/python3 -B -c 'import socket; socket.socket(socket.AF_UNIX)' >/dev/null 2>&1`
       const bridgeProbe = network
-        ? `/usr/bin/python3 -B -c 'import socket; socket.create_connection(("127.0.0.1", 3128), 2).close()' || exit 48; `
+        ? `/usr/bin/python3 -B -c 'import socket, time
+for attempt in range(20):
+    try:
+        with socket.create_connection(("127.0.0.1", 3128), 0.1): break
+    except OSError: time.sleep(0.05)
+else: raise SystemExit(48)' || exit 48; `
         : ''
       const command = `test ! -e /proc/self/fd/4 && test ! -e /proc/self/fd/5 || exit 45; ${network ? '!' : ''} ${socketProbe} || exit 46; ${bridgeProbe}( : > target ) 2>/dev/null && exit 47; exit 31`
-      const wrap = async (text: string) =>
-        launch.wrapFixture(
-          await (network
-            ? manager.wrapWithSandboxDiagnostics(text, '/bin/sh')
-            : manager.wrapWithFilesystemOnlyDiagnostics(
-                text,
-                '/bin/sh',
-                filesystem,
-              )),
-          network,
-        )
+      const wrap = (text: string) =>
+        network
+          ? manager.wrapWithSandboxDiagnostics(text, '/bin/sh')
+          : manager.wrapWithFilesystemOnlyDiagnostics(
+              text,
+              '/bin/sh',
+              filesystem,
+            )
       let wrappedCount = 0
       try {
         if (network)
@@ -107,15 +185,15 @@ for (const network of [false, true]) {
         // A namespace failure before this exit sentinel is not specific to
         // the diagnostics helper. Keep the confinement checks below separate.
         const baseline = await (network
-          ? manager.wrapWithSandboxDiagnostics('exit 31', '/bin/sh')
-          : manager.wrapWithFilesystemOnlyDiagnostics(
-              'exit 31',
-              '/bin/sh',
-              filesystem,
-            ))
+          ? manager.wrapWithSandbox(command, '/bin/sh')
+          : manager.wrapWithFilesystemOnly(command, '/bin/sh', filesystem))
         wrappedCount++
-        expect(baseline.linuxReport).toBeUndefined()
-        const baselineResult = await run(baseline, dirs[0]!, launch)
+        const baselineResult = await run(
+          { command: baseline },
+          dirs[0]!,
+          launch,
+        )
+        expect(baselineResult.code, 'ordinary trusted Linux launch').toBe(31)
 
         const running: Array<ReturnType<typeof run>> = []
         for (const dir of dirs) {
@@ -126,31 +204,88 @@ for (const network of [false, true]) {
           running.push(run(wrapped, dir, launch))
         }
         const results = await Promise.all(running)
-        expect(baselineResult.code, 'ordinary trusted Linux launch').toBe(31)
         for (const [index, result] of results.entries()) {
           const path = join(dirs[index]!, 'target')
           expect(existsSync(path)).toBe(false)
-          expect(result.code, 'private Linux diagnostics fixture').toBe(31)
+          expect(result.code, 'production Linux diagnostics').toBe(31)
           expect(result.entries).toContainEqual({
             path,
             access: 'write',
             quality: 'possible-blocked-write',
           })
-          expect(result.entries.map(entry => entry.path)).not.toContain(
+          expect(result.entries!.map(entry => entry.path)).not.toContain(
             join(dirs[1 - index]!, 'target'),
           )
         }
         const disconnected = await wrap(`/bin/sleep 0.5; ${command}`)
         wrappedCount++
-        const afterDisconnect = await run(disconnected, dirs[0]!, launch, true)
+        const afterDisconnect = await run(disconnected, dirs[0]!, launch, {
+          reportMode: 'disconnect',
+        })
         expect(afterDisconnect.reportDropped).toBe(true)
         expect(afterDisconnect.code).toBe(31)
+        const missing = await wrap(command)
+        wrappedCount++
+        const withoutReport = await run(missing, dirs[0]!, launch, {
+          reportMode: 'missing',
+        })
+        expect(withoutReport.code).toBe(31)
+        expect(withoutReport.entries).toEqual([])
+        expect(missing.diagnostics.availability).toBe('unavailable')
+        const inherited = await wrap(command)
+        wrappedCount++
+        const underSeccomp = await run(inherited, dirs[0]!, launch, {
+          inheritedSeccomp: true,
+        })
+        expect(underSeccomp.code).toBe(31)
+        expect(underSeccomp.entries).toEqual([])
+        expect(inherited.diagnostics.availability).toBe('unavailable')
+
+        if (process.env.SRT_VERIFY_LINUX_OBSERVER_READINESS_FAILURE === '1') {
+          for (const fault of ['reject', 'deadline'] as const) {
+            const marker = join(output, `execution-count-${fault}`)
+            const failedProbe = await wrap(
+              `printf 'once\\n' >> '${marker}' || exit 49; ${command}`,
+            )
+            wrappedCount++
+            const fallback = await run(failedProbe, dirs[0]!, launch, {
+              observerFault: fault,
+            })
+            expect(fallback.stderr).toContain(
+              fault === 'reject'
+                ? 'test: rejected observer probe reply'
+                : 'test: observer probe reply interrupted',
+            )
+            expect(
+              fallback.code,
+              `confined fallback before watchdog (${fault})`,
+            ).toBe(31)
+            expect(fallback.entries).toEqual([])
+            expect(failedProbe.diagnostics.availability).toBe('unavailable')
+            expect(readFileSync(marker, 'utf8')).toBe('once\n')
+          }
+
+          // stdout is inherited by the candidate, so this marker proves the
+          // workload entered once without causing a notification itself.
+          const failedResponder = await wrap(
+            `printf 'entered\\n'; ( : > target ); printf 'resumed\\n'; exit 31`,
+          )
+          wrappedCount++
+          const teardown = await run(failedResponder, dirs[0]!, launch, {
+            observerFault: 'committed',
+          })
+          expect(teardown.stderr).toContain(
+            'test: rejected committed observer reply',
+          )
+          expect(teardown.code, 'fatal teardown before watchdog').toBe(125)
+          expect(teardown.stdout).toBe('entered\n')
+        }
         expect(existsSync(join(dirs[0]!, 'target'))).toBe(false)
       } finally {
-        launch.cancelReports()
         while (wrappedCount-- > 0) manager.cleanupAfterCommand()
         await manager.reset()
         rmSync(root, { recursive: true, force: true })
+        rmSync(output, { recursive: true, force: true })
       }
     },
     20_000,
@@ -161,7 +296,7 @@ for (const network of [false, true]) {
   test.skipIf(!enabled || process.platform !== 'darwin')(
     `live macOS diagnostics (network=${network}) attribute Seatbelt denials to identical commands`,
     async () => {
-      const manager = createSandboxManager()
+      const manager = runtime!.createSandboxManager()
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'srt-diag-macos-')))
       const dirs = ['a', 'b'].map(name => join(root, name))
       dirs.forEach(dir => mkdirSync(dir))
@@ -197,7 +332,7 @@ for (const network of [false, true]) {
             access: 'write',
             quality: 'kernel-denial',
           })
-          expect(result.entries.map(entry => entry.path)).not.toContain(
+          expect(result.entries!.map(entry => entry.path)).not.toContain(
             join(dirs[1 - index]!, 'target'),
           )
         }

@@ -783,13 +783,28 @@ paths of at most 4096 bytes each. No shell output is interpreted.
 - **macOS**: `{ path, access: 'read' | 'write', quality: 'kernel-denial' }`
   denotes a recognized Seatbelt log record bearing the invocation's opaque tag.
   Missing, delayed, private, and unrecognized records are omitted.
-- **Linux**: Public managers currently return `availability: 'unavailable'`
-  without changing the launch or opening any report channel. The internal
-  native tests exercise the experimental trusted x64/arm64 implementation.
-  Its `{ path, access: 'write', quality: 'possible-blocked-write' }` records
-  describe racy write _attempts_, not kernel denials or syscall results.
-  Successful writes can appear in the list. Do not enable the experimental
-  path for consumers before native verification.
+- **Linux**: The manager returned by `createTrustedLinuxSandboxManager()`
+  can collect on x64 and arm64 with private `/proc` and a helper matching the
+  packaged build manifest (architecture, observer ABI, and SHA-256 digest).
+  Other Linux managers, and calls that cannot set up a private observer, fall
+  back to their ordinary confinement without a per-call report. Observation
+  requires clean inherited seccomp state and a working notification round trip;
+  it never changes inherited filters. Linux hints
+  have shape `{ path, access: 'write', quality: 'possible-blocked-write' }`.
+  They describe racy write _attempts_, not kernel denials or syscall results.
+  Successful writes can appear, and missing records are normal.
+
+When `linuxReport` is present, spawn the trusted launcher's shell with its
+trusted environment and put `'pipe'` at stdio indexes 4 and 5, in addition
+to the usual workload data FD 3. Call `linuxReport.attach(child.stdio[4])`
+and `linuxReport.writeHelper(child.stdio[5])` immediately after spawn. Handle
+pipe errors (including early child exit) and finish only after the child's
+`'close'` event. The helper pipe carries an immutable snapshot of the installed
+runtime helper to Bubblewrap; the report pipe is unique to the invocation and
+is not inherited by the workload. The trusted worker starts with observation
+only after the supervisor has received its listener. If that setup fails,
+the helper runs the ordinary confined workload without observation. Use the
+string-only wrapping methods if your launcher cannot provide these descriptors.
 
 The two diagnostic qualities are advisory. Neither grants permissions or
 should be used to authorize or replay an operation. The scoped collector and
@@ -809,26 +824,19 @@ npm pack --dry-run
 out=$(mktemp -d)
 npm pack --pack-destination "$out"
 tar -tf "$out/brglng-sandbox-runtime-0.0.84.tgz" > "$out/contents.txt"
-grep 'macos-filesystem-diagnostics' "$out/contents.txt"
-! grep -E '^package/test/|linux-filesystem-diagnostics|apply-seccomp-diagnostics-v1' "$out/contents.txt"
+grep 'filesystem-diagnostics' "$out/contents.txt"
+! grep -E '^package/test/|apply-seccomp-diagnostics-v1|observer-readiness-test' "$out/contents.txt"
 ```
 
 On a Linux x64/arm64 host with working unprivileged user/PID namespaces, install
 `bubblewrap`, `socat`, `python3`, `gcc`, and `libseccomp-dev` (Ubuntu package
-names). Build the experiment only in a working checkout with
-`npx --yes bun vendor/seccomp/build.ts --diagnostics-test`. The experimental
-helper and its launch fixture stay under `test/sandbox/fixtures/`, outside the
-package. On that Linux host or on a macOS host with functional Seatbelt and
-system log access, run the benign live checks:
+names). Run `npm run build:seccomp` to build both helpers and the manifest, then
+`npm run build` to include the manifest in the compiled runtime. On that Linux
+host or on a macOS host with functional Seatbelt and system log access:
 
 ```sh
 SRT_VERIFY_FILESYSTEM_DIAGNOSTICS=1 npx --yes bun test test/sandbox/filesystem-diagnostics-live.test.ts
 ```
-
-The combined Linux experiment is not verified. A nested user-namespace map
-failure can occur during helper setup even if the ordinary trusted launcher
-passes. Keep this live check mandatory: do not relax descriptor protection or
-add privileges to make the experimental fixture pass.
 
 ### Advanced: Bring Your Own Proxy
 

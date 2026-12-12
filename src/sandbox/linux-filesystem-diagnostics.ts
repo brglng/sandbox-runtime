@@ -4,43 +4,39 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readFileSync,
   readSync,
   type BigIntStats,
 } from 'node:fs'
-import type { Writable } from 'node:stream'
-import { randomBytes } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
-import { createTrustedLinuxSandboxManager } from '../../../src/index.js'
-import { getBundledApplySeccompPath } from '../../../src/sandbox/generate-seccomp-filter.js'
-import { quote } from '../../../src/utils/shell-quote.js'
-import type { Readable } from 'node:stream'
+import type { Readable, Writable } from 'node:stream'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   createDiagnosticLineReader,
   createFilesystemDiagnosticBuffer,
   type FilesystemDiagnostic,
   type FilesystemDiagnostics,
   type SandboxCommandWithDiagnostics,
-} from '../../../src/sandbox/filesystem-diagnostics.js'
+} from './filesystem-diagnostics.js'
 
 export const linuxFilesystemReportFd = 4
 export const linuxFilesystemHelperFd = 5
 
-export function createLinuxFilesystemDiagnosticsMonitor() {
+export interface LinuxFilesystemDiagnosticsScope {
+  tag: string
+  diagnostics: FilesystemDiagnostics
+  linuxReport: Pick<
+    NonNullable<SandboxCommandWithDiagnostics['linuxReport']>,
+    'fd' | 'attach'
+  >
+}
+
+export function createLinuxFilesystemDiagnosticsMonitor(onIdle?: () => void) {
   const active = new Set<() => void>()
   return {
     cancelAll() {
       for (const cancel of active) cancel()
     },
-    open(signal?: AbortSignal):
-      | ({ tag: string } & Required<{
-          diagnostics: FilesystemDiagnostics
-          linuxReport: Pick<
-            NonNullable<SandboxCommandWithDiagnostics['linuxReport']>,
-            'fd' | 'attach'
-          >
-        }>)
-      | undefined {
+    open(signal?: AbortSignal): LinuxFilesystemDiagnosticsScope | undefined {
       if (signal?.aborted || active.size >= 128) return
       const tag = randomBytes(16).toString('hex')
       const buffer = createFilesystemDiagnosticBuffer()
@@ -59,6 +55,7 @@ export function createLinuxFilesystemDiagnosticsMonitor() {
         signal?.removeEventListener('abort', cancel)
         clearTimeout(timer)
         stream?.destroy()
+        if (active.size === 0) onIdle?.()
       }
       function cancel() {
         if (!active.has(cancel)) return
@@ -68,6 +65,7 @@ export function createLinuxFilesystemDiagnosticsMonitor() {
         resolveFinish?.(Object.freeze([]))
       }
       function complete() {
+        if (!active.has(cancel)) return
         release()
         resolveFinish?.(buffer.take())
       }
@@ -152,11 +150,25 @@ function statIdentity(stat: BigIntStats): string {
   ].join(':')
 }
 
-// Capture once from the native test build; never reopen this pathname for a launch.
-export function snapshotLinuxDiagnosticsHelper(path: string | undefined) {
-  if (!path) return
+// Capture trusted package bytes before any workload; never reopen for a launch.
+export function snapshotLinuxDiagnosticsHelper(
+  path: string | undefined,
+  trustedManifest: URL,
+  arch: string,
+) {
+  const machine = arch === 'x64' ? 62 : arch === 'arm64' ? 183 : undefined
+  if (!path || machine === undefined) return
   let fd: number | undefined
   try {
+    // The native build generates this manifest and the JS build installs it
+    // beside the runtime module, independently of the executable's location.
+    const manifest = JSON.parse(readFileSync(trustedManifest, 'utf8'))
+    if (
+      manifest?.abi !== 'srt-invocation-fs-diagnostics-v1' ||
+      manifest.arch !== arch ||
+      typeof manifest.sha256 !== 'string'
+    )
+      return
     const identity = statIdentity(lstatSync(path, { bigint: true }))
     fd = openSync(
       path,
@@ -176,7 +188,19 @@ export function snapshotLinuxDiagnosticsHelper(path: string | undefined) {
       if (!n) return
       read += n
     }
-    if (statIdentity(fstatSync(fd, { bigint: true })) !== identity) return
+    if (
+      statIdentity(fstatSync(fd, { bigint: true })) !== identity ||
+      bytes.length < 64 ||
+      bytes.readUInt32BE(0) !== 0x7f454c46 ||
+      bytes[4] !== 2 ||
+      bytes[5] !== 1 ||
+      bytes[6] !== 1 ||
+      // Linux can execute ET_EXEC and static position-independent ET_DYN.
+      ![2, 3].includes(bytes.readUInt16LE(16)) ||
+      bytes.readUInt16LE(18) !== machine ||
+      createHash('sha256').update(bytes).digest('hex') !== manifest.sha256
+    )
+      return
     // Each transfer owns its copy; neither callers nor the workload can mutate
     // the launcher's snapshot. The consumer supplies the trusted host pipe.
     return (sink: Writable) => sink.end(Buffer.from(bytes))
@@ -184,109 +208,5 @@ export function snapshotLinuxDiagnosticsHelper(path: string | undefined) {
     return
   } finally {
     if (fd !== undefined) closeSync(fd)
-  }
-}
-
-// Parse arguments emitted by the trusted wrapper without running bwrap or
-// evaluating any command bytes originally handled by quote().
-export function trustedWrapperArgv(wrapped: string): string[] {
-  const parsed = spawnSync(
-    '/bin/sh',
-    ['-c', `set -- ${wrapped}\nprintf '%s\\0' "$@"`],
-    {
-      encoding: 'utf8',
-    },
-  )
-  if (parsed.status !== 0) throw new Error('Invalid trusted fixture wrapper')
-  return parsed.stdout.split('\0').slice(0, -1)
-}
-
-/** The experiment consumes a regular trusted wrapper only in the test tree. */
-export function renderLinuxDiagnosticsFixture(
-  wrapped: string,
-  tag: string,
-  network: boolean,
-  seccomp: string,
-): string {
-  const argv = trustedWrapperArgv(wrapped)
-  const boundary = argv.indexOf('--')
-  if (boundary < 0 || !argv.slice(0, boundary).includes('--proc')) {
-    throw new Error('Experimental diagnostics require isolated /proc')
-  }
-  let workload = argv.slice(boundary + 1)
-  let bridge: string[] = []
-  if (network) {
-    const [shell, flag, script] = workload
-    const marker = 'socks_pid=$!\n'
-    const bridgeEnd = script?.indexOf(marker) ?? -1
-    if (!shell || flag !== '-c' || !script || bridgeEnd < 0) {
-      throw new Error('Expected trusted network bridge fixture')
-    }
-    const tail = bridgeEnd + marker.length
-    bridge = ['--bridge', shell, script.slice(0, tail) + 'printf R; wait']
-    const [filter, ...rest] = trustedWrapperArgv(script.slice(tail))
-    if (filter !== seccomp) throw new Error('Unexpected fixture Unix filter')
-    workload = rest
-  }
-  if (workload[3] !== 'srt-env' || !workload[4]?.startsWith('/dev/.srt-env-')) {
-    throw new Error('Expected trusted workload restore fixture')
-  }
-  const helper = `/dev/.srt-helper-${randomBytes(16).toString('hex')}`
-  return quote([
-    ...argv.slice(0, boundary),
-    '--perms',
-    '0500',
-    '--ro-bind-data',
-    String(linuxFilesystemHelperFd),
-    helper,
-    '--',
-    helper,
-    network ? 'restrict-unix' : 'observe-only',
-    tag,
-    ...bridge,
-    '--',
-    ...workload,
-  ])
-}
-
-export function createTrustedLinuxDiagnosticsFixture() {
-  const testHelper = fileURLToPath(
-    new URL('./.native/apply-seccomp-diagnostics-v1', import.meta.url),
-  )
-  const writeHelper = snapshotLinuxDiagnosticsHelper(testHelper)
-  const seccomp = getBundledApplySeccompPath()
-  if (!writeHelper || !seccomp)
-    throw new Error('Build the Linux diagnostics fixture first')
-  const launch = createTrustedLinuxSandboxManager()
-  const monitor = createLinuxFilesystemDiagnosticsMonitor()
-  return {
-    ...launch,
-    wrapFixture(
-      wrapped: SandboxCommandWithDiagnostics,
-      network: boolean,
-    ): SandboxCommandWithDiagnostics {
-      const scope = monitor.open()
-      if (!scope) throw new Error('Linux diagnostics fixture scope unavailable')
-      try {
-        return {
-          command: renderLinuxDiagnosticsFixture(
-            wrapped.command,
-            scope.tag,
-            network,
-            seccomp,
-          ),
-          diagnostics: scope.diagnostics,
-          linuxReport: {
-            ...scope.linuxReport,
-            helperFd: linuxFilesystemHelperFd,
-            writeHelper,
-          },
-        }
-      } catch (error) {
-        scope.diagnostics.cancel()
-        throw error
-      }
-    },
-    cancelReports: monitor.cancelAll,
   }
 }

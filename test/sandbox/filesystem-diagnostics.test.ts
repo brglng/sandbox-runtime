@@ -4,7 +4,7 @@ import type { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { createSandboxManager } from '../../src/index.js'
-import { createLinuxFilesystemDiagnosticsMonitor } from './fixtures/linux-filesystem-diagnostics.js'
+import { createLinuxFilesystemDiagnosticsMonitor } from '../../src/sandbox/linux-filesystem-diagnostics.js'
 import { createMacOSFilesystemDiagnosticsMonitor } from '../../src/sandbox/macos-filesystem-diagnostics.js'
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
 

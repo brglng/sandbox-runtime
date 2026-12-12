@@ -1,6 +1,24 @@
 import { accessSync, constants, lstatSync, realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { getBundledApplySeccompPath } from './generate-seccomp-filter.js'
+import {
+  getBundledApplySeccompPath,
+  getBundledSeccompHelperPath,
+} from './generate-seccomp-filter.js'
+import { snapshotLinuxDiagnosticsHelper } from './linux-filesystem-diagnostics.js'
+
+// The installed runtime must be trusted when loaded. Later managers use the
+// same immutable snapshot, even if a workload can write to its original path.
+const writeDiagnosticsHelper =
+  process.platform === 'linux'
+    ? snapshotLinuxDiagnosticsHelper(
+        getBundledSeccompHelperPath('apply-seccomp-fs-diagnostics'),
+        new URL(
+          `./filesystem-diagnostics-helper-${process.arch}.json`,
+          import.meta.url,
+        ),
+        process.arch,
+      )
+    : undefined
 
 export const trustedLinuxHostPath = '/usr/bin:/bin'
 
@@ -100,6 +118,7 @@ export function resolveTrustedLinuxLauncher(
     workloadEnvironment: { ...workloadEnvironment },
     workloadData: undefined as Buffer | undefined,
     seccomp,
+    writeDiagnosticsHelper,
   }
 }
 

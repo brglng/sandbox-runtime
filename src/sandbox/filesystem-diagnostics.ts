@@ -19,9 +19,10 @@ export interface FilesystemDiagnostics {
 export interface SandboxCommandWithDiagnostics {
   command: string
   diagnostics: FilesystemDiagnostics
-  /** Reserved for a Linux transport. Released managers do not return it. */
+  /** Present only for an invocation configured by the trusted Linux manager. */
   linuxReport?: {
     readonly fd: 4
+    /** Attach the spawned child's private report pipe before waiting for it. */
     attach(stream: Readable): void
     /** Bubblewrap consumes the attested helper snapshot from this host pipe. */
     readonly helperFd: 5

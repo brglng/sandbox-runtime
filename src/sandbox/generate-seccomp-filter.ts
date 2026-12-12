@@ -171,7 +171,13 @@ export function getApplySeccompBinaryPath(
 }
 
 export function getBundledApplySeccompPath(): string | undefined {
-  return getLocalSeccompPaths('apply-seccomp').find(candidate => {
+  return getBundledSeccompHelperPath('apply-seccomp')
+}
+
+export function getBundledSeccompHelperPath(
+  filename: 'apply-seccomp' | 'apply-seccomp-fs-diagnostics',
+): string | undefined {
+  return getLocalSeccompPaths(filename).find(candidate => {
     try {
       fs.accessSync(candidate, fs.constants.X_OK)
       return fs.lstatSync(candidate).isFile()

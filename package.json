@@ -12,7 +12,7 @@
     "node": ">=20.11.0"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node vendor/seccomp/copy-diagnostics-manifests.mjs",
     "build:seccomp": "bun vendor/seccomp/build.ts",
     "build:srt-win": "bun vendor/srt-win/build.ts",
     "clean": "rm -rf dist",
@@ -53,6 +53,8 @@
     "dist",
     "vendor/seccomp/x64/apply-seccomp",
     "vendor/seccomp/arm64/apply-seccomp",
+    "vendor/seccomp/x64/apply-seccomp-fs-diagnostics",
+    "vendor/seccomp/arm64/apply-seccomp-fs-diagnostics",
     "vendor/srt-win",
     "README.md",
     "LICENSE"

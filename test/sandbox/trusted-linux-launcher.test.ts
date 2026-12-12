@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test'
 import { rejects } from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 import {
   mkdtempSync,
   realpathSync,
@@ -25,10 +27,7 @@ import {
   isTrustedLinuxExecutablePath,
   type TrustedLinuxLauncher,
 } from '../../src/sandbox/trusted-linux-launcher.js'
-import {
-  renderLinuxDiagnosticsFixture,
-  snapshotLinuxDiagnosticsHelper,
-} from './fixtures/linux-filesystem-diagnostics.js'
+import { snapshotLinuxDiagnosticsHelper } from '../../src/sandbox/linux-filesystem-diagnostics.js'
 
 test('trusted Linux accepts the Ubuntu Noble socat package target only under known system bin directories', () => {
   expect(isTrustedLinuxExecutablePath('socat', '/usr/bin/socat1')).toBe(true)
@@ -49,6 +48,7 @@ const launcher: TrustedLinuxLauncher = {
   workloadEnvironment: { PATH: '/work/fixtures/bin' },
   workloadData: undefined,
   seccomp: '/package/vendor/apply-seccomp',
+  writeDiagnosticsHelper: undefined,
   probeIdentity: 'fixture',
   assertUnchanged() {},
 }
@@ -323,16 +323,15 @@ test('trusted diagnostics launch only the private snapshot; the bridge setup and
       wrapped++
       const usual = wrapperArgv(wrappedCommand)
       expect(usual.filter(arg => arg === '--ro-bind-data')).toHaveLength(1)
-      const argv = wrapperArgv(
-        renderLinuxDiagnosticsFixture(
-          wrappedCommand,
-          tag,
-          network,
-          launcher.seccomp,
-        ),
-      )
+      const diagnosed = await wrapCommandWithSandboxLinux({
+        ...common,
+        trustedLauncher: { ...launcher },
+        openFilesystemDiagnostics: () => tag,
+      })
+      wrapped++
+      const argv = wrapperArgv(diagnosed)
       const helperMount = argv.findIndex(arg =>
-        arg.startsWith('/dev/.srt-helper-'),
+        arg.startsWith('/dev/.srt-fs-diagnostics-'),
       )
       const snapshot = argv[helperMount]
       expect(argv.slice(helperMount - 4, helperMount + 6)).toEqual([
@@ -373,34 +372,69 @@ test('snapshotLinuxDiagnosticsHelper transfers the same bytes after the source i
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'srt-report-snapshot-')))
   const helper = join(dir, 'helper')
   const alias = join(dir, 'alias')
+  const manifest = pathToFileURL(join(dir, 'trusted.json'))
+  const original = Buffer.alloc(64)
+  original.writeUInt32BE(0x7f454c46)
+  original[4] = 2
+  original[5] = 1
+  original[6] = 1
+  original.writeUInt16LE(2, 16)
+  original.writeUInt16LE(62, 18)
+  const sha256 = createHash('sha256').update(original).digest('hex')
+  const build = { arch: 'x64', abi: 'srt-invocation-fs-diagnostics-v1', sha256 }
+  function snapshot(path: string) {
+    return snapshotLinuxDiagnosticsHelper(path, manifest, 'x64')
+  }
   try {
-    writeFileSync(helper, 'original bytes')
+    writeFileSync(helper, original)
     symlinkSync(helper, alias)
-    const write = snapshotLinuxDiagnosticsHelper(helper)
+    expect(snapshot(helper)).toBeUndefined()
+    for (const mismatch of [
+      { arch: 'arm64' },
+      { abi: 'other' },
+      { sha256: '0'.repeat(64) },
+    ]) {
+      writeFileSync(manifest, JSON.stringify({ ...build, ...mismatch }))
+      expect(snapshot(helper)).toBeUndefined()
+    }
+    const wrongMachine = Buffer.from(original)
+    wrongMachine.writeUInt16LE(183, 18)
+    writeFileSync(helper, wrongMachine)
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        ...build,
+        sha256: createHash('sha256').update(wrongMachine).digest('hex'),
+      }),
+    )
+    expect(snapshot(helper)).toBeUndefined()
+    writeFileSync(helper, original)
+    writeFileSync(manifest, JSON.stringify(build))
+    const write = snapshot(helper)
     expect(write).toBeDefined()
-    expect(snapshotLinuxDiagnosticsHelper(alias)).toBeUndefined()
+    expect(snapshot(alias)).toBeUndefined()
     renameSync(helper, join(dir, 'old'))
     writeFileSync(helper, 'replacement')
     for (let i = 0; i < 2; i++) {
-      const bytes = await new Promise<string>(resolve => {
+      const bytes = await new Promise<Buffer>(resolve => {
         write?.(
           new Writable({
             write(chunk: Buffer, _encoding, done) {
-              resolve(chunk.toString())
+              resolve(Buffer.from(chunk))
               chunk.fill(0)
               done()
             },
           }),
         )
       })
-      expect(bytes).toBe('original bytes')
+      expect(bytes).toEqual(original)
     }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('Linux diagnostics fixture refuses a wrapper without a private proc mount', async () => {
+test('Linux diagnostics are unavailable without a private proc mount', async () => {
   const command = await wrapCommandWithSandboxLinux({
     ...fixture,
     writeConfig: { allowOnly: [], denyWithinAllow: [] },
@@ -408,16 +442,14 @@ test('Linux diagnostics fixture refuses a wrapper without a private proc mount',
     needsNetworkRestriction: false,
     allowAllUnixSockets: true,
     enableWeakerNestedSandbox: true,
+    openFilesystemDiagnostics: () => {
+      throw new Error('must not open a report')
+    },
   })
   try {
-    expect(() =>
-      renderLinuxDiagnosticsFixture(
-        command,
-        'a'.repeat(32),
-        false,
-        launcher.seccomp,
-      ),
-    ).toThrow('require isolated /proc')
+    const argv = wrapperArgv(command)
+    expect(argv).not.toContain('--proc')
+    expect(argv.filter(arg => arg === '--ro-bind-data')).toHaveLength(1)
   } finally {
     cleanupBwrapMountPoints()
   }

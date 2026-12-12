@@ -4,7 +4,6 @@ dist
 .DS_Store
 vendor/seccomp/x64/
 vendor/seccomp/arm64/
-test/sandbox/fixtures/.native/
 vendor/srt-win/x64/
 vendor/srt-win/arm64/
 vendor/srt-win/target/

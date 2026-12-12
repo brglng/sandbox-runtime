@@ -42,6 +42,7 @@
 #include <stdint.h>
 #include <sched.h>
 #include <signal.h>
+#include <time.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <sys/mount.h>
@@ -105,9 +106,8 @@
  * boundary; the path reported here is a HINT for diagnostics and must never
  * gate a policy decision.
  *
- * Every failure path is fail-open: any error before the filter is installed
- * disables observation and proceeds; any error after still drains the notify
- * fd with CONTINUE so the workload cannot wedge. */
+ * Invocation diagnostics instead commit a trusted pre-exec candidate only
+ * after the report supervisor proves a round trip on the live listener. */
 
 #ifndef SECCOMP_IOCTL_NOTIF_RECV
 #  define SECCOMP_IOC_MAGIC '!'
@@ -297,7 +297,11 @@ static int recv_fd(int sock) {
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
                           .msg_control = u.ctl, .msg_controllen = sizeof(u.ctl) };
     ssize_t r;
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+    r = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+#else
     do { r = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC); } while (r < 0 && errno == EINTR);
+#endif
     if (r <= 0) return -1;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
@@ -309,48 +313,8 @@ static int recv_fd(int sock) {
     return -1;
 }
 
-#ifdef SRT_DIAGNOSTICS_V1
-/* Prove fd transfer and receiver readiness before any filter is installed.
- * Both peers are single-threaded; the receiver closes the test fd before ACK,
- * so the listener handoff has the same available descriptor slot. */
-static int verify_observer_peer(int sock, int sender) {
-    char marker;
-    ssize_t n;
-    if (sender) {
-        if (send_fd(sock, sock) < 0) return -1;
-        do { n = read(sock, &marker, 1); } while (n < 0 && errno == EINTR);
-        return n == 1 && marker == 'R' ? 0 : -1;
-    }
-    int test = recv_fd(sock);
-    if (test < 0) return -1;
-    close(test);
-    do { n = send(sock, "R", 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
-    return n == 1 ? 0 : -1;
-}
-#endif
-
-/* Called in the WORKER after PR_SET_NO_NEW_PRIVS. Installs the USER_NOTIF
- * filter and ships the listener fd to the outer stub over the pre-fork
- * socketpair. Never fatal: any pre-filter failure sends a no-fd marker and
- * returns; any post-filter failure raw-writes a diagnostic and _exit()s
- * (continuing would either wedge on the next matched syscall or leave a
- * filter with no listener, which makes matched syscalls fail ENOSYS).
- *
- * Audited syscalls between the seccomp() return and execve():
- *   sendmsg, close, close, prctl(PR_SET_SECCOMP), execve
- * None are in the observe match set (write-intent fs) and none are
- * in the unix-block set (socket(AF_UNIX)/io_uring), so the worker cannot
- * trap on itself before exec. perror()/snprintf() are deliberately avoided
- * post-filter to keep this set closed. */
-static void install_observe_filter(int sp_fd) {
-    if (sp_fd < 0) return;
-#ifdef SRT_DIAGNOSTICS_V1
-    if (verify_observer_peer(sp_fd, 1) < 0) {
-        close(sp_fd);
-        return;
-    }
-#endif
-
+/* Create a listener without running any workload or transferring the fd. */
+static int create_observe_listener(void) {
     /* The supervisor replies with SECCOMP_USER_NOTIF_FLAG_CONTINUE, which
      * kernels older than 5.5 reject with EINVAL *without* completing the
      * notification — the trapped syscall would block forever. CONTINUE is
@@ -360,28 +324,26 @@ static void install_observe_filter(int sp_fd) {
      * old — skip the observer entirely and stay fail-open. */
     if (!(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
                   SECCOMP_FILTER_FLAG_TSYNC_ESRCH, NULL) == -1 &&
-          errno == EFAULT)) {
-        (void)!write(sp_fd, "E", 1);
-        close(sp_fd);
-        return;
-    }
+          errno == EFAULT)) return -1;
 
     struct sock_filter filt[80];
     int len = build_observe_bpf(filt, (int)(sizeof(filt)/sizeof(filt[0])));
-    if (len < 0) { (void)!write(sp_fd, "E", 1); close(sp_fd); return; }
+    if (len < 0) return -1;
     struct sock_fprog prog = { .len = (unsigned short)len, .filter = filt };
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                       SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
+}
 
-    int nfd = (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
-                           SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
+#ifndef SRT_INVOCATION_FS_DIAGNOSTICS
+/* Legacy monitor: hand the listener to the existing outer stub. */
+static void install_observe_filter(int sp_fd) {
+    if (sp_fd < 0) return;
+    int nfd = create_observe_listener();
     if (nfd < 0) {
-        /* EINVAL: kernel <5.0. EBUSY: another listener already installed.
-         * Either way, no filter is active — fail open. */
         (void)!write(sp_fd, "E", 1);
         close(sp_fd);
         return;
     }
-
-    /* --- filter is now live --- */
     if (send_fd(sp_fd, nfd) < 0) {
         static const char msg[] = "apply-seccomp: observe sendmsg failed\n";
         (void)!write(2, msg, sizeof(msg) - 1);
@@ -390,6 +352,7 @@ static void install_observe_filter(int sp_fd) {
     close(sp_fd);
     close(nfd);   /* outer stub now holds the only reference */
 }
+#endif
 
 /* ---- Outer-stub supervisor --------------------------------------------- */
 
@@ -507,6 +470,7 @@ static void emit_event(int out, const struct observe_call *oc, int nr, pid_t pid
     }
 }
 
+#ifndef SRT_INVOCATION_FS_DIAGNOSTICS
 static int connect_observe_sock(const char *path) {
     if (!path || !*path) return -1;
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -521,6 +485,7 @@ static int connect_observe_sock(const char *path) {
     signal(SIGPIPE, SIG_IGN);
     return s;
 }
+#endif
 
 /* Service the notify fd until the inner-init child exits. Runs in the OUTER
  * STUB, which never installed either seccomp filter. Always replies CONTINUE,
@@ -540,7 +505,7 @@ static void free_responder(struct observe_responder *r) {
 
 static int prepare_responder(struct observe_responder *r) {
     if (syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &r->sizes) < 0) {
-#ifdef SRT_DIAGNOSTICS_V1
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
         return -1;
 #else
         r->sizes.seccomp_notif = sizeof(*r->req);
@@ -557,7 +522,7 @@ static int prepare_responder(struct observe_responder *r) {
     return r->req && r->resp && r->pbuf && r->fbuf1 && r->fbuf2 ? 0 : -1;
 }
 
-static void supervise(pid_t child, int notify_fd, int out_sock,
+static int supervise(pid_t child, int notify_fd, int out_sock,
                       const char *enc, int host_proc_fd, const char *tag,
                       struct observe_responder *r) {
     struct seccomp_notif *req = r->req;
@@ -573,6 +538,7 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
     pfds[1].fd = pidfd;     pfds[1].events = POLLIN;
     nfds_t nfds = pidfd >= 0 ? 2 : 1;
     int tmo = pidfd >= 0 ? -1 : 200;
+    int result = 0;
 
     if (tag) {
         char ready[80];
@@ -582,7 +548,15 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
     }
     for (;;) {
         int pr = poll(pfds, nfds, tmo);
-        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            result = -1;
+            break;
+        }
+        if (tag && ((pfds[0].revents | pfds[1].revents) & (POLLERR | POLLNVAL))) {
+            result = -1;
+            break;
+        }
 
         if (pfds[0].revents & POLLIN) {
             memset(req, 0, r->sizes.seccomp_notif);
@@ -636,7 +610,11 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
                 int sent;
                 do { sent = ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_SEND, resp); }
                 while (sent < 0 && errno == EINTR);
-                if (tag && sent < 0) continue;
+                if (tag && sent < 0) {
+                    if (errno == ENOENT) continue;
+                    result = -1;
+                    break;
+                }
                 for (int k = 0; k < 2; k++) {
                     if (flen[k] > 0) {
                         emit_event(out_sock, oc, req->data.nr, req->pid,
@@ -644,6 +622,7 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
                     }
                 }
             } else if (errno != EINTR && errno != ENOENT) {
+                result = -1;
                 break;
             }
         }
@@ -661,6 +640,7 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
     }
 
     if (pidfd >= 0) close(pidfd);
+    return result;
 }
 
 static void die(const char *msg) {
@@ -697,24 +677,29 @@ static int write_file(const char *path, const char *fmt, ...) {
  * (forwards to inner init) and the inner init (forwards to the worker).
  * PID 1 ignores signals it has no handler for, so the inner init MUST install
  * these or SIGTERM from the outside is silently dropped. */
-static volatile pid_t forward_target = -1;
+static volatile sig_atomic_t forward_target = -1;
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+static volatile sig_atomic_t startup_signal;
+#endif
 
 static void forward_signal(int sig) {
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+    startup_signal = sig;
+#endif
     if (forward_target > 0) {
         kill(forward_target, sig);
     }
 }
 
-static void install_forwarders(pid_t target) {
+static const int forwarded_signals[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 };
+#define FORWARDED_SIGNALS_COUNT (sizeof(forwarded_signals) / sizeof(forwarded_signals[0]))
+
+static void install_forwarders(pid_t target, struct sigaction *previous) {
     forward_target = target;
     struct sigaction sa = { .sa_handler = forward_signal };
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT,  &sa, NULL);
-    sigaction(SIGHUP,  &sa, NULL);
-    sigaction(SIGQUIT, &sa, NULL);
-    sigaction(SIGUSR1, &sa, NULL);
-    sigaction(SIGUSR2, &sa, NULL);
+    for (size_t i = 0; i < FORWARDED_SIGNALS_COUNT; i++)
+        sigaction(forwarded_signals[i], &sa, previous ? &previous[i] : NULL);
 }
 
 /*
@@ -746,7 +731,178 @@ static int reap_until(pid_t main_child) {
     }
 }
 
-#ifdef SRT_DIAGNOSTICS_V1
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+static void exec_workload(char **argv, const struct sock_fprog *unix_filter) {
+    if (unix_filter) {
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+            die("apply-seccomp: prctl(PR_SET_NO_NEW_PRIVS)");
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, unix_filter) < 0)
+            die("apply-seccomp: prctl(PR_SET_SECCOMP)");
+    }
+    execvp(argv[0], argv);
+    die("apply-seccomp: execvp");
+}
+
+/* Keep the probe private and side-effect-free: this write-intent openat
+ * always fails with ENOENT when the kernel continues it normally. */
+static const char observer_probe_path[] = "";
+static volatile sig_atomic_t observer_probe_expired;
+
+static void expire_observer_probe(int signum) {
+    (void)signum;
+    observer_probe_expired = 1;
+}
+
+static int await_probe_event(int fd) {
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    while (!observer_probe_expired && !startup_signal) {
+        int polled = poll(&pfd, 1, -1);
+        if (polled > 0) return (pfd.revents & POLLIN) ? 0 : -1;
+        if (polled == 0 || errno != EINTR) break;
+    }
+    return -1;
+}
+
+/* Bound the whole transaction, including blocking notification ioctls.
+ * The repeating signal also interrupts an ioctl entered just as the first
+ * deadline signal arrived. The timer belongs only to the supervisor. */
+static int prove_observer(pid_t candidate, int socket_fd, struct observe_responder *r) {
+    sigset_t mask;
+    if (sigprocmask(SIG_BLOCK, NULL, &mask) < 0 || sigismember(&mask, SIGURG)) return -1;
+    struct sigaction previous, alarm_action = { .sa_handler = expire_observer_probe };
+    sigemptyset(&alarm_action.sa_mask);
+    if (sigaction(SIGURG, &alarm_action, &previous) < 0) return -1;
+    int accepted = -1;
+    timer_t timer;
+    struct sigevent signal_event = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGURG };
+    if (timer_create(CLOCK_MONOTONIC, &signal_event, &timer) == 0) {
+        const struct itimerspec deadline = { .it_value = {1, 0}, .it_interval = {0, 100000000} };
+        observer_probe_expired = 0;
+        if (timer_settime(timer, 0, &deadline, NULL) == 0 && await_probe_event(socket_fd) == 0) {
+            int listener = recv_fd(socket_fd);
+            if (listener >= 0) {
+                memset(r->req, 0, r->sizes.seccomp_notif);
+                if (await_probe_event(listener) == 0 &&
+                    ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, r->req) == 0 &&
+                    r->req->pid == (unsigned)candidate && r->req->data.arch == SRT_AUDIT_ARCH &&
+                    r->req->data.nr == __NR_openat &&
+                    (int32_t)r->req->data.args[0] == AT_FDCWD &&
+                    r->req->data.args[1] == (uintptr_t)observer_probe_path &&
+                    r->req->data.args[2] == O_WRONLY) {
+                    memset(r->resp, 0, r->sizes.seccomp_notif_resp);
+                    r->resp->id = r->req->id;
+                    r->resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                    char marker;
+                    if (ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, r->resp) == 0 &&
+                        await_probe_event(socket_fd) == 0 &&
+                        recv(socket_fd, &marker, 1, MSG_DONTWAIT) == 1 && marker == 'P' &&
+                        !observer_probe_expired && !startup_signal) {
+                        accepted = listener;
+                    }
+                }
+                if (accepted < 0) close(listener);
+            }
+        }
+        timer_delete(timer);
+    }
+    sigaction(SIGURG, &previous, NULL);
+    return accepted;
+}
+
+static int inherited_seccomp_is_clean(void) {
+    if (prctl(PR_GET_SECCOMP, 0, 0, 0, 0) != SECCOMP_MODE_DISABLED) return 0;
+    FILE *status = fopen("/proc/self/status", "re");
+    if (!status) return 0;
+    int mode = -1;
+    char line[256];
+    while (fgets(line, sizeof(line), status)) {
+        if (sscanf(line, "Seccomp: %d", &mode) == 1) break;
+    }
+    fclose(status);
+    return mode == SECCOMP_MODE_DISABLED;
+}
+
+/* The original confined exec is the fallback until the supervisor commits
+ * the candidate after completing a notification on its actual listener. The
+ * candidate has not restored the workload environment or run any user code
+ * before ACK; on failure it exits and is reaped before fallback. */
+static void observe_workload(char **argv, const struct sock_fprog *unix_filter,
+                             int report_fd, const char *tag) {
+    if (report_fd < 0) return;
+    /* In this single-threaded bootstrap 0 attests no inherited policy.
+     * Never layer a competing USER_NOTIF observer on any existing filter. */
+    if (!inherited_seccomp_is_clean()) {
+        close(report_fd);
+        return;
+    }
+    int sp[2] = { -1, -1 };
+    int proc_fd = -1;
+    struct observe_responder responder = {0};
+    if (prctl(PR_SET_DUMPABLE, 0) < 0 || prepare_responder(&responder) < 0)
+        goto unavailable;
+    proc_fd = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (proc_fd < 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0)
+        goto unavailable;
+
+    pid_t child = fork();
+    if (child < 0) goto unavailable;
+    if (child == 0) {
+        close(report_fd);
+        close(proc_fd);
+        close(sp[0]);
+        int notify_fd = -1;
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0)
+            notify_fd = create_observe_listener();
+        char ack;
+        ssize_t n;
+        if (notify_fd < 0 || send_fd(sp[1], notify_fd) < 0) _exit(125);
+        if (syscall(SYS_openat, (long)AT_FDCWD, observer_probe_path, (long)O_WRONLY, 0L) != -1 ||
+            errno != ENOENT || send(sp[1], "P", 1, MSG_NOSIGNAL) != 1) _exit(125);
+        do { n = read(sp[1], &ack, 1); } while (n < 0 && errno == EINTR);
+        if (n != 1 || ack != 'R') _exit(125);
+        close(notify_fd);
+        close(sp[1]);
+        exec_workload(argv, unix_filter);
+    }
+
+    struct sigaction previous[FORWARDED_SIGNALS_COUNT] = {0};
+    install_forwarders(child, previous);
+    close(sp[1]);
+    sp[1] = -1;
+    int notify_fd = prove_observer(child, sp[0], &responder);
+    ssize_t sent = -1;
+    if (notify_fd >= 0 && !startup_signal)
+        sent = send(sp[0], "R", 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+    close(sp[0]);
+    sp[0] = -1;
+    if (sent == 1) {
+        int observed = supervise(child, notify_fd, report_fd, NULL, proc_fd, tag, &responder);
+        if (observed < 0) {
+            /* No replay after commit. bwrap owns teardown of the sandbox's
+             * PID namespace; never wait while holding an unserviced listener. */
+            (void)kill(child, SIGKILL);
+            _exit(125);
+        }
+        close(notify_fd);
+        _exit(reap_until(child));
+    }
+    /* Candidate may still be blocked in its probe when the deadline expires. */
+    (void)kill(child, SIGKILL);
+    if (notify_fd >= 0) close(notify_fd);
+    (void)reap_until(child);
+    forward_target = -1;
+    for (size_t i = 0; i < FORWARDED_SIGNALS_COUNT; i++)
+        sigaction(forwarded_signals[i], &previous[i], NULL);
+
+unavailable:
+    if (startup_signal) _exit(128 + startup_signal);
+    if (sp[0] >= 0) close(sp[0]);
+    if (sp[1] >= 0) close(sp[1]);
+    if (proc_fd >= 0) close(proc_fd);
+    free_responder(&responder);
+    close(report_fd);
+}
+
 static int start_bridges(const char *shell, const char *script, int report_fd) {
     int ready[2];
     if (pipe2(ready, O_CLOEXEC) < 0) return -1;
@@ -778,17 +934,17 @@ int main(int argc, char *argv[]) {
     }
 
     char **command_argv = &argv[1];
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
     const char *diagnostics_tag = NULL;
-    int report_fd = -1;
-    int restrict_unix = 1;
-#ifdef SRT_DIAGNOSTICS_V1
+    int report_fd;
+
     /* Only the trusted bootstrap may invoke this ABI. No named endpoint, no
      * environment opt-in, and no report fd or tag is inherited by the workload. */
     if (argc < 5 || strlen(argv[2]) != 32 ||
         strspn(argv[2], "0123456789abcdef") != 32 ||
         (strcmp(argv[1], "restrict-unix") && strcmp(argv[1], "observe-only")))
         return 1;
-    restrict_unix = !strcmp(argv[1], "restrict-unix");
+    int restrict_unix = !strcmp(argv[1], "restrict-unix");
     int separator = 3;
     if (restrict_unix && argc >= 8 && !strcmp(argv[3], "--bridge")) separator = 6;
     if (strcmp(argv[separator], "--")) return 1;
@@ -803,9 +959,7 @@ int main(int argc, char *argv[]) {
         peer.ss_family == AF_UNIX && peer_len == sizeof(sa_family_t) &&
         getsockopt(report_fd, SOL_SOCKET, SO_TYPE, &sock_type, &sock_type_len) == 0 &&
         sock_type == SOCK_STREAM &&
-        fcntl(report_fd, F_SETFD, FD_CLOEXEC) == 0 &&
-        /* In observe-only mode the workload shares our PID namespace. */
-        prctl(PR_SET_DUMPABLE, 0) == 0) {
+        fcntl(report_fd, F_SETFD, FD_CLOEXEC) == 0) {
         diagnostics_tag = argv[2];
     } else {
         close(report_fd);
@@ -821,28 +975,26 @@ int main(int argc, char *argv[]) {
         .filter = (struct sock_filter *)unix_block_bpf,
     };
 
-    /* ---- Optional observation: pre-fork setup --------------------------- */
-#ifdef SRT_DIAGNOSTICS_V1
-    const char *observe_sock = NULL;
-    const char *encoded_cmd = NULL;
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+    if (!restrict_unix) {
+        observe_workload(command_argv, NULL, report_fd, diagnostics_tag);
+        exec_workload(command_argv, NULL);
+    }
 #else
     const char *observe_sock = getenv("SRT_OBSERVE_SOCK");
     const char *encoded_cmd = getenv("SRT_ENCODED_CMD");
-#endif
     int sp[2] = { -1, -1 };
     struct observe_responder responder = {0};
-#ifdef SRT_DIAGNOSTICS_V1
-    int responder_ready = diagnostics_tag && prepare_responder(&responder) == 0;
-#else
     int responder_ready = observe_sock && *observe_sock;
-#endif
     if (responder_ready && SRT_AUDIT_ARCH != 0) {
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0) {
-            sp[0] = sp[1] = -1;   /* fail open */
-        }
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0)
+            sp[0] = sp[1] = -1;
     }
-
-    if (sp[0] < 0) free_responder(&responder);
+    /* Keep the procfs matching the legacy outer observer's PID namespace. */
+    int host_proc_fd = sp[0] >= 0
+        ? open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC)
+        : -1;
+#endif
 
     /* ---- New PID + mount namespaces. Children (not us) enter the PID ns. ----
      *
@@ -860,20 +1012,7 @@ int main(int argc, char *argv[]) {
      * succeeds but the new namespace grants no capabilities, so the setgroups
      * write fails. In that case we abort: the caller must supply CAP_SYS_ADMIN.
      */
-    /* Pinned handle to the CURRENT /proc: the worker's fresh /proc mount
-     * for the new pid namespace lands in the mount namespace we are about
-     * to unshare into (fork shares it), hiding host pids from the path
-     * "/proc". Only used when observation is active; harmless otherwise. */
-    if (!restrict_unix && sp[0] < 0) {
-        if (report_fd >= 0) close(report_fd);
-        execvp(command_argv[0], command_argv);
-        die("apply-seccomp: execvp");
-    }
-    int host_proc_fd = sp[0] >= 0
-        ? open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC)
-        : -1;
-
-    if (restrict_unix && unshare(CLONE_NEWPID | CLONE_NEWNS) < 0) {
+    if (unshare(CLONE_NEWPID | CLONE_NEWNS) < 0) {
         if (errno != EPERM) {
             die("apply-seccomp: unshare(CLONE_NEWPID|CLONE_NEWNS)");
         }
@@ -901,33 +1040,22 @@ int main(int argc, char *argv[]) {
     }
 
     pid_t child = fork();
-    if (child < 0) {
-        if (!restrict_unix) {
-            close(report_fd);
-            if (host_proc_fd >= 0) close(host_proc_fd);
-            close(sp[0]);
-            close(sp[1]);
-            execvp(command_argv[0], command_argv);
-        }
-        die("apply-seccomp: fork");
-    }
+    if (child < 0) die("apply-seccomp: fork");
 
     if (child > 0) {
         /* Outer stub: still in bwrap's PID namespace. Forward signals,
          * optionally service the USER_NOTIF observation fd, then relay the
          * child's exit status. Never under either seccomp filter. */
+        install_forwarders(child, NULL);
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+        if (report_fd >= 0) close(report_fd);
+#else
         if (sp[1] >= 0) close(sp[1]);
-        install_forwarders(child);
-
         if (sp[0] >= 0) {
-            int notify_fd = -1;
-#ifdef SRT_DIAGNOSTICS_V1
-            if (verify_observer_peer(sp[0], 0) == 0)
-#endif
-                notify_fd = recv_fd(sp[0]);
+            int notify_fd = recv_fd(sp[0]);
             close(sp[0]);
             if (notify_fd >= 0) {
-                int out = diagnostics_tag ? report_fd : connect_observe_sock(observe_sock);
+                int out = connect_observe_sock(observe_sock);
                 if (out < 0) {
                     char buf[256];
                     int n = snprintf(buf, sizeof(buf),
@@ -943,19 +1071,16 @@ int main(int argc, char *argv[]) {
                                     MSG_DONTWAIT | MSG_NOSIGNAL);
                     }
                 }
-#ifndef SRT_DIAGNOSTICS_V1
-                responder_ready = prepare_responder(&responder) == 0;
-#endif
-                if (responder_ready)
+                if (prepare_responder(&responder) == 0)
                     supervise(child, notify_fd, out, encoded_cmd, host_proc_fd,
-                              diagnostics_tag, &responder);
-                if (out >= 0 && out != report_fd) close(out);
+                              NULL, &responder);
+                if (out >= 0) close(out);
                 close(notify_fd);
             }
             free_responder(&responder);
         }
+#endif
 
-        if (report_fd >= 0) close(report_fd);
         int status;
         for (;;) {
             pid_t r = waitpid(child, &status, 0);
@@ -969,20 +1094,10 @@ int main(int argc, char *argv[]) {
         _exit(WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
     }
 
-    if (sp[0] >= 0) free_responder(&responder);
-
-    /* Drop the report endpoint before any workload code or env is restored. */
-    if (report_fd >= 0) close(report_fd);
+#ifndef SRT_INVOCATION_FS_DIAGNOSTICS
     if (host_proc_fd >= 0) close(host_proc_fd);
     if (sp[0] >= 0) close(sp[0]);
-
-    if (!restrict_unix) {
-        /* bwrap already set NO_NEW_PRIVS. Do not add the Unix socket filter,
-         * remount /proc or create another isolation namespace in this mode. */
-        install_observe_filter(sp[1]);
-        execvp(command_argv[0], command_argv);
-        die("apply-seccomp: execvp");
-    }
+#endif
 
     /* ================================================================
      * Inner init — PID 1 in the nested PID namespace.
@@ -1002,9 +1117,13 @@ int main(int argc, char *argv[]) {
      * userns above is the isolation boundary; this remount only hides
      * outer PIDs from `ls /proc`. enableWeakerNestedSandbox targets
      * exactly this environment. */
-    if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0
-        && errno != EPERM) {
-        die("apply-seccomp: mount(/proc)");
+    if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) {
+        if (errno != EPERM) die("apply-seccomp: mount(/proc)");
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+        /* Relative paths require procfs for this responder's PID namespace. */
+        if (report_fd >= 0) close(report_fd);
+        report_fd = -1;
+#endif
     }
 
     /* bwrap --cap-add places CAP_SYS_ADMIN in the ambient set so it survives
@@ -1013,6 +1132,10 @@ int main(int argc, char *argv[]) {
     if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) {
         die("apply-seccomp: prctl(PR_CAP_AMBIENT_CLEAR_ALL)");
     }
+
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+    observe_workload(command_argv, &prog, report_fd, diagnostics_tag);
+#endif
 
     /* Fork the real workload so PID 1 can stay as a non-dumpable reaper. */
     pid_t worker = fork();
@@ -1024,16 +1147,19 @@ int main(int argc, char *argv[]) {
         /* Inner init: reap everything, exit with the worker's status.
          * When PID 1 exits the kernel tears down the whole namespace.
          * PID 1 drops signals without handlers, so install forwarders. */
+#ifndef SRT_INVOCATION_FS_DIAGNOSTICS
         if (sp[1] >= 0) close(sp[1]);
-        install_forwarders(worker);
+#endif
+        install_forwarders(worker, NULL);
         _exit(reap_until(worker));
     }
 
     /* ---- Worker (inner PID 2): apply seccomp and exec. ---- */
-#ifndef SRT_DIAGNOSTICS_V1
+#ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+    exec_workload(command_argv, &prog);
+#else
     unsetenv("SRT_OBSERVE_SOCK");
     unsetenv("SRT_ENCODED_CMD");
-#endif
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
         die("apply-seccomp: prctl(PR_SET_NO_NEW_PRIVS)");
     }
@@ -1048,5 +1174,6 @@ int main(int argc, char *argv[]) {
 
     execvp(command_argv[0], command_argv);
     die("apply-seccomp: execvp");
+#endif
     return 1;
 }

@@ -76,6 +76,10 @@ import {
   expandGlobPattern,
 } from './sandbox-utils.js'
 import { SandboxViolationStore } from './sandbox-violation-store.js'
+import {
+  createLinuxFilesystemDiagnosticsMonitor,
+  linuxFilesystemHelperFd,
+} from './linux-filesystem-diagnostics.js'
 import { createMacOSFilesystemDiagnosticsMonitor } from './macos-filesystem-diagnostics.js'
 import {
   unavailableFilesystemDiagnostics,
@@ -161,6 +165,7 @@ function unregisterCleanup(cleanup: () => Promise<void>): void {
 
 interface InvocationDiagnosticsRequest {
   diagnostics: FilesystemDiagnostics
+  linuxReport?: SandboxCommandWithDiagnostics['linuxReport']
 }
 
 export interface ISandboxManager {
@@ -248,6 +253,11 @@ function createManager(
       if (!sessionOwnsCleanup) unregisterCleanup(reset)
     },
   )
+  const linuxFilesystemDiagnostics = trustedLauncher?.writeDiagnosticsHelper
+    ? createLinuxFilesystemDiagnosticsMonitor(() => {
+        if (!sessionOwnsCleanup) unregisterCleanup(reset)
+      })
+    : undefined
   let config: SandboxRuntimeConfig | undefined
   let httpProxyServer: ReturnType<typeof createHttpProxyServer> | undefined
   let socksProxyServer: SocksProxyWrapper | undefined
@@ -1582,6 +1592,24 @@ function createManager(
           socatPath: config?.socatPath,
           observeSocketPath: linuxMonitor?.observeSocketPath,
           trustedLauncher,
+          openFilesystemDiagnostics:
+            diagnosticsRequest && !fsDisabled
+              ? () => {
+                  abortSignal?.throwIfAborted()
+                  const writeHelper = trustedLauncher?.writeDiagnosticsHelper
+                  if (resetPromise || !writeHelper) return
+                  const scope = linuxFilesystemDiagnostics?.open(abortSignal)
+                  if (!scope) return
+                  registerCleanup(reset, resetSession)
+                  diagnosticsRequest.diagnostics = scope.diagnostics
+                  diagnosticsRequest.linuxReport = {
+                    ...scope.linuxReport,
+                    helperFd: linuxFilesystemHelperFd,
+                    writeHelper,
+                  }
+                  return scope.tag
+                }
+              : undefined,
         })
 
       case 'windows':
@@ -2035,6 +2063,7 @@ function createManager(
     unregisterCleanup(reset)
     sessionOwnsCleanup = false
     macOSFilesystemDiagnostics.cancelAll()
+    linuxFilesystemDiagnostics?.cancelAll()
     // Windows: release this session's sandbox-user ACEs. Best-effort
     // — log anomalies rather than throw, so teardown always
     // completes. Leftover ACEs are recoverable later via
