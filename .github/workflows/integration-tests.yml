@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: ['main']
+    branches: ['main', 'release/file-only-grants']
   pull_request:
     branches: ['**']
 
@@ -162,6 +162,20 @@ jobs:
       - name: Run tests
         if: matrix.os != 'windows'
         run: npm test
+
+      - name: Require live exact-file grants (macOS release validation)
+        if: matrix.os == 'macos' && github.ref == 'refs/heads/release/file-only-grants'
+        env:
+          SRT_REQUIRE_MACOS_REGULAR_FILE_READ_GRANTS: '1'
+        run: bun test test/sandbox/macos-regular-file-read-grants.test.ts
+
+      - name: Test private Linux diagnostics fixture (release validation)
+        if: matrix.os == 'linux' && github.ref == 'refs/heads/release/file-only-grants'
+        env:
+          SRT_VERIFY_FILESYSTEM_DIAGNOSTICS: '1'
+        run: |
+          bun vendor/seccomp/build.ts --diagnostics-test
+          bun test test/sandbox/filesystem-diagnostics-live.test.ts
 
       - name: Run Node.js fallback tests
         if: matrix.os != 'windows'
