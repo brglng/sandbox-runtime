@@ -222,10 +222,23 @@ Write-Host "R5 ok: outbound blocked for srt-sandbox (curl exit=$($r.exit))"
 $inRangeR = Bind-Listener ($PortHi..($PortLo+5))
 $portInR  = $inRangeR.LocalEndpoint.Port
 try {
-  $r = RExec @('--', $pwsh, '-NoProfile', '-Command',
-    "(Test-NetConnection 127.0.0.1 -Port $portInR " +
-    "-WarningAction SilentlyContinue).TcpTestSucceeded")
-  if ($r.out -notmatch '(?i)\bTrue\b') {
+  # This row only needs a TCP handshake, not the NetTCPIP diagnostics
+  # module. Bound the connect separately from the broker watchdog.
+  $connect = @'
+$ErrorActionPreference = 'Stop'
+$client = [System.Net.Sockets.TcpClient]::new()
+try {
+  $pending = $client.ConnectAsync([System.Net.IPAddress]::Loopback, PORT)
+  if (-not $pending.Wait(5000)) { throw 'Loopback TCP connect timed out' }
+  Write-Output 'R5B-CONNECTED'
+} finally {
+  $client.Dispose()
+}
+'@
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(
+    $connect.Replace('PORT', [string]$portInR)))
+  $r = RExec @('--', $pwsh, '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)
+  if ($r.exit -ne 0 -or $r.out.Trim() -cne 'R5B-CONNECTED') {
     throw "R5b: loopback to in-range port $portInR did not succeed. raw: $($r.raw)"
   }
   Write-Host "R5b ok: in-range loopback permitted for srt-sandbox (port=$portInR)"
