@@ -12,7 +12,20 @@ import {
   serializeLinuxWorkloadEnvironment,
 } from '../../src/sandbox/linux-workload-environment.js'
 import { quote } from '../../src/utils/shell-quote.js'
-import type { TrustedLinuxLauncher } from '../../src/sandbox/trusted-linux-launcher.js'
+import {
+  isTrustedLinuxExecutablePath,
+  type TrustedLinuxLauncher,
+} from '../../src/sandbox/trusted-linux-launcher.js'
+
+test('trusted Linux accepts the Ubuntu Noble socat package target only under known system bin directories', () => {
+  expect(isTrustedLinuxExecutablePath('socat', '/usr/bin/socat1')).toBe(true)
+  expect(isTrustedLinuxExecutablePath('socat', '/bin/socat')).toBe(true)
+  expect(isTrustedLinuxExecutablePath('socat', '/usr/local/bin/socat1')).toBe(
+    false,
+  )
+  expect(isTrustedLinuxExecutablePath('socat', '/usr/bin/socat2')).toBe(false)
+  expect(isTrustedLinuxExecutablePath('bwrap', '/usr/bin/socat1')).toBe(false)
+})
 
 const launcher: TrustedLinuxLauncher = {
   bwrapPath: '/usr/bin/bwrap',

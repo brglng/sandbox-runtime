@@ -4,13 +4,28 @@ import { getBundledApplySeccompPath } from './generate-seccomp-filter.js'
 
 export const trustedLinuxHostPath = '/usr/bin:/bin'
 
-function trustedSystemExecutable(name: string): string {
+type TrustedSystemExecutable = 'bwrap' | 'socat' | 'true' | 'sh'
+
+export function isTrustedLinuxExecutablePath(
+  name: TrustedSystemExecutable,
+  canonicalPath: string,
+): boolean {
+  if (!trustedLinuxHostPath.split(':').includes(dirname(canonicalPath)))
+    return false
+  const target = basename(canonicalPath)
+  // Ubuntu Noble's socat package installs socat -> socat1 in /usr/bin.
+  return (
+    name === 'sh' ||
+    target === name ||
+    (name === 'socat' && target === 'socat1')
+  )
+}
+
+function trustedSystemExecutable(name: TrustedSystemExecutable): string {
   for (const root of trustedLinuxHostPath.split(':')) {
     try {
       const candidate = realpathSync(join(root, name))
-      if (!trustedLinuxHostPath.split(':').includes(dirname(candidate)))
-        continue
-      if (name !== 'sh' && basename(candidate) !== name) continue
+      if (!isTrustedLinuxExecutablePath(name, candidate)) continue
       const file = lstatSync(candidate)
       if (!file.isFile() || file.uid !== 0 || file.mode & 0o022) continue
       let directory = dirname(candidate)
