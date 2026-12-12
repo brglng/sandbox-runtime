@@ -346,7 +346,17 @@ for (`$i = 0; `$i -lt 8; `$i++) {
 Probe 'real-user' $hostPid
 if (`$rp -eq 0) { 'NORUNNER' } else { Probe 'runner' `$rp }
 "@
-$r = RExec @('--', $pwsh, '-NoProfile', '-Command', $probeR9)
+# Use a non-interactive host for the smoke test's redirected stdio. Keep
+# a benign startup control separate from the access checks so a runner hang
+# identifies whether PowerShell reached a command at all.
+$r9Shell = @('--', $pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command')
+Write-Host 'R9 setup: starting non-interactive PowerShell'
+$r9Startup = RExec ($r9Shell + "Write-Output 'R9-POWERSHELL-READY'")
+if ($r9Startup.exit -ne 0 -or $r9Startup.stdout.Trim() -ne 'R9-POWERSHELL-READY') {
+  throw "R9 setup: non-interactive PowerShell did not start. raw: $($r9Startup.raw)"
+}
+Write-Host 'R9 setup: PowerShell command startup verified; running access checks'
+$r = RExec ($r9Shell + $probeR9)
 Write-Host "R9 probe output: $($r.out.Trim())"
 if ($r.out -match 'OPENED:real-user') {
   throw "R9: child got PROCESS_CREATE_PROCESS on a real-user " +
