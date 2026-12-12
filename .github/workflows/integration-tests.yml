@@ -160,6 +160,7 @@ jobs:
         run: npm run build:seccomp
 
       - name: Build project
+        id: build-project
         if: matrix.os != 'windows'
         run: npm run build
 
@@ -168,7 +169,11 @@ jobs:
         run: npm test
 
       - name: Require live exact-file grants (macOS release validation)
-        if: matrix.os == 'macos' && github.ref == 'refs/heads/release/file-only-grants'
+        # Report this gate even if the full suite fails.
+        if: >-
+          ${{ !cancelled() && steps.build-project.outcome == 'success' &&
+              matrix.os == 'macos' &&
+              github.ref == 'refs/heads/release/file-only-grants' }}
         env:
           SRT_REQUIRE_MACOS_REGULAR_FILE_READ_GRANTS: '1'
           SRT_DEBUG: '1'
