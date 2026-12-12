@@ -349,8 +349,22 @@ if (`$rp -eq 0) { 'NORUNNER' } else { Probe 'runner' `$rp }
 # Use a non-interactive host for the smoke test's redirected stdio. Keep
 # a benign startup control separate from the access checks so a runner hang
 # identifies whether PowerShell reached a command at all.
-$r9Shell = @('--', $pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command')
-Write-Host 'R9 setup: starting non-interactive PowerShell'
+$r9PowerShell = $pwsh
+$r9Environment = @()
+if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') {
+  # The hosted ARM64 runner already invokes this harness in PowerShell 7.
+  # Use that exact native executable instead of legacy Windows PowerShell.
+  $r9PowerShell = Join-Path $PSHOME 'pwsh.exe'
+  if ($PSVersionTable.PSEdition -ne 'Core' -or
+      [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'Arm64' -or
+      -not (Test-Path -LiteralPath $r9PowerShell -PathType Leaf)) {
+    throw 'R9 setup: run this smoke fixture from native ARM64 pwsh.exe'
+  }
+  $r9Environment = @('--env', 'POWERSHELL_TELEMETRY_OPTOUT=1',
+                     '--env', 'POWERSHELL_UPDATECHECK=Off')
+}
+$r9Shell = $r9Environment + @('--', $r9PowerShell, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command')
+Write-Host "R9 setup: starting non-interactive PowerShell ($r9PowerShell)"
 $r9Startup = RExec ($r9Shell + "Write-Output 'R9-POWERSHELL-READY'")
 if ($r9Startup.exit -ne 0 -or $r9Startup.stdout.Trim() -ne 'R9-POWERSHELL-READY') {
   throw "R9 setup: non-interactive PowerShell did not start. raw: $($r9Startup.raw)"
