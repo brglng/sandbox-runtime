@@ -16,7 +16,9 @@ jobs:
       matrix:
         include:
           - arch: x86-64
-            runner: ubuntu-latest
+            # Noble matches the supported ARM image; 26.04 failed the
+            # existing nested-userns baseline even without diagnostics.
+            runner: ubuntu-24.04
             os: linux
           - arch: arm64
             runner: ubuntu-24.04-arm
@@ -179,12 +181,16 @@ jobs:
           SRT_DEBUG: '1'
         run: bun test test/sandbox/macos-regular-file-read-grants.test.ts
 
-      - name: Test private Linux diagnostics fixture (release validation)
-        if: matrix.os == 'linux' && github.ref == 'refs/heads/release/file-only-grants'
+      - name: Require live Linux filesystem diagnostics
+        # Report this gate even if the full suite fails.
+        if: >-
+          ${{ !cancelled() && steps.build-project.outcome == 'success' &&
+              matrix.os == 'linux' }}
         env:
           SRT_VERIFY_FILESYSTEM_DIAGNOSTICS: '1'
+          SRT_VERIFY_LINUX_OBSERVER_READINESS_FAILURE: '1'
         run: |
-          bun vendor/seccomp/build.ts --diagnostics-test
+          bun vendor/seccomp/build.ts --observer-readiness-test
           bun test test/sandbox/filesystem-diagnostics-live.test.ts
 
       - name: Run Node.js fallback tests
@@ -210,7 +216,9 @@ jobs:
       matrix:
         include:
           - arch: x86-64
-            runner: ubuntu-latest
+            # Noble matches the supported ARM image; 26.04 failed the
+            # existing nested-userns baseline even without diagnostics.
+            runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
 
@@ -245,7 +253,7 @@ jobs:
               echo "Docker namespace baseline (not the runtime gate):"
               uname -rm
               bwrap --version
-              if bwrap --unshare-user --unshare-net --ro-bind / / \
+              if bwrap --unshare-user --unshare-net --ro-bind / / --bind /proc /proc \
                 /usr/bin/unshare --user --map-root-user /bin/true; then
                 echo "Nested user namespace map control passed"
               else
