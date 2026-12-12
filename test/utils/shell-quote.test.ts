@@ -42,6 +42,20 @@ describe('quote', () => {
     expect(wrapped).not.toContain('\\!')
   })
 
+  it('uses absolute macOS bootstrap executables with a custom child PATH', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      command: 'printf fixture',
+      binShell: '/bin/sh',
+      needsNetworkRestriction: false,
+      readConfig: undefined,
+      writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
+      setEnvVars: { PATH: '/fixture/search/bin' },
+    })
+    expect(wrapped).toStartWith('/usr/bin/env PATH=/fixture/search/bin ')
+    expect(wrapped).toContain(' /usr/bin/sandbox-exec -p ')
+    expect(wrapped).toEndWith(" /bin/sh -c 'printf fixture'")
+  })
+
   it('leaves shell-safe words bare and single-quotes the rest', () => {
     expect(quote(['env', 'A=b', '/usr/bin/sandbox-exec', '-p'])).toBe(
       'env A=b /usr/bin/sandbox-exec -p',

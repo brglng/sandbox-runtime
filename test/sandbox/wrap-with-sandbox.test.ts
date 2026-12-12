@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test'
-import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
+import {
+  createSandboxManager,
+  SandboxManager,
+} from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
 import { wrapCommandWithSandboxLinux } from '../../src/sandbox/linux-sandbox-utils.js'
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
@@ -7,6 +10,141 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isLinux, isMacOS, isSupportedPlatform } from '../helpers/platform.js'
+
+describe('macOS exact filesystem profile', () => {
+  const base = '/private/var/fixture'
+  const read = `${base}/read`
+  const write = `${base}/write`
+  const publicFile = `${read}/public`
+  const params = {
+    command: 'printf fixture',
+    binShell: '/bin/sh',
+    needsNetworkRestriction: false,
+    readConfig: undefined,
+    writeConfig: undefined,
+  }
+  const snapshot = {
+    denyRead: [read],
+    denyWrite: [write],
+    allowRead: [base],
+    allowWrite: [base],
+    allowReadFiles: [publicFile],
+  }
+
+  it('renders snapshot paths with deny precedence and a literal file-only exception', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      ...params,
+      exactFilesystem: snapshot,
+    })
+    const readAllow = `(allow file-read* (subpath "${base}"))`
+    const readDeny = `(deny file-read* (subpath "${read}"))`
+    const writeAllow = `(allow file-write* (subpath "${base}"))`
+    const protectedWrite = `(deny file-write* (subpath "${read}"))`
+    expect(wrapped).toContain(readAllow)
+    expect(wrapped.indexOf(readDeny)).toBeGreaterThan(
+      wrapped.indexOf(readAllow),
+    )
+    expect(
+      wrapped.indexOf(`(allow file-read* (literal "${publicFile}"))`),
+    ).toBeGreaterThan(wrapped.indexOf(readDeny))
+    expect(wrapped).not.toContain(
+      `(allow file-read* (subpath "${publicFile}"))`,
+    )
+    expect(wrapped).toContain(writeAllow)
+    expect(wrapped.indexOf(protectedWrite)).toBeGreaterThan(
+      wrapped.indexOf(writeAllow),
+    )
+    for (const op of ['file-write-create', 'file-write-unlink']) {
+      expect(wrapped).toContain(`(deny ${op}\n  (subpath "${write}")`)
+      expect(wrapped).toContain(`(deny ${op}\n  (literal "${base}")`)
+      expect(wrapped).not.toContain(`(allow ${op}`)
+    }
+    expect(wrapped).not.toContain(
+      'allow file-ioctl file-read-data file-write-data',
+    )
+  })
+
+  it('rejects ambiguous paths, overlapping grants, and added file policy', () => {
+    for (const input of [
+      'fixture/file',
+      `${base}/**`,
+      `${base}/./file`,
+      `${base}/`,
+    ]) {
+      for (const field of [
+        'denyRead',
+        'denyWrite',
+        'allowRead',
+        'allowWrite',
+        'allowReadFiles',
+      ]) {
+        expect(() =>
+          wrapCommandWithSandboxMacOS({
+            ...params,
+            exactFilesystem: { ...snapshot, [field]: [input] },
+          }),
+        ).toThrow('normalized absolute literal paths')
+      }
+    }
+    for (const overrides of [
+      { allowRead: [read] },
+      { allowRead: [publicFile] },
+      { allowWrite: [write] },
+      { allowWrite: [publicFile] },
+      { allowReadFiles: [read] },
+      { allowReadFiles: [`${write}/other`] },
+      { denyRead: [read, publicFile] },
+    ]) {
+      expect(() =>
+        wrapCommandWithSandboxMacOS({
+          ...params,
+          exactFilesystem: { ...snapshot, ...overrides },
+        }),
+      ).toThrow('not representable')
+    }
+    expect(() =>
+      wrapCommandWithSandboxMacOS({
+        ...params,
+        exactFilesystem: snapshot,
+        allowPty: true,
+      }),
+    ).toThrow('additional file policy')
+  })
+
+  it('keeps ordinary normalization and explicit move allowances', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      ...params,
+      readConfig: { denyOnly: ['fixture/ordinary'] },
+      writeConfig: { allowOnly: [base], denyWithinAllow: [] },
+    })
+    expect(wrapped).toContain(
+      `(subpath ${JSON.stringify(join(process.cwd(), 'fixture/ordinary'))})`,
+    )
+    expect(wrapped).toContain('(allow file-write-unlink')
+  })
+
+  it.if(isMacOS)(
+    'routes opted-in paths from the manager without implicit writes',
+    async () => {
+      const manager = createSandboxManager()
+      const { allowReadFiles, ...paths } = snapshot
+      const filesystem = { ...paths, macOSExactFilesystem: { allowReadFiles } }
+      const wrapped = await manager.wrapWithSandbox(
+        params.command,
+        params.binShell,
+        { filesystem },
+      )
+      expect(wrapped).toContain(`(allow file-read* (literal "${publicFile}"))`)
+      expect(wrapped).toContain(`(deny file-write* (subpath "${write}"))`)
+      expect(wrapped).not.toContain('(allow file-write* (subpath "/dev/null"))')
+      await expect(
+        manager.wrapWithSandbox(params.command, params.binShell, {
+          filesystem: { ...filesystem, disabled: true },
+        }),
+      ).rejects.toThrow('requires macOS filesystem enforcement')
+    },
+  )
+})
 
 /**
  * Create a test configuration with network access
