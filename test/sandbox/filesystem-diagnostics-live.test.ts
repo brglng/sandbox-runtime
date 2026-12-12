@@ -31,6 +31,7 @@ async function run(
     reportMode?: 'disconnect' | 'missing'
     observerFault?: 'reject' | 'deadline' | 'committed'
     inheritedSeccomp?: boolean
+    traceReport?: boolean
   } = {},
 ) {
   const data = launch?.takeWorkloadData()
@@ -58,6 +59,7 @@ async function run(
   let child: ChildProcess | undefined
   let watchdog: ReturnType<typeof setTimeout> | undefined
   let reportDropped = false
+  let reportTranscript = ''
   let phase = 'preparing launcher'
   const transfers = new Set<string>()
   const started = performance.now()
@@ -65,6 +67,29 @@ async function run(
     return {
       stdout: outputPaths ? readFileSync(outputPaths[0], 'utf8') : '',
       stderr: outputPaths ? readFileSync(outputPaths[1], 'utf8') : '',
+    }
+  }
+  function reportTrace() {
+    if (!options.traceReport) return undefined
+    let ready = false
+    let malformed = 0
+    const paths: string[] = []
+    for (const line of reportTranscript.split('\n')) {
+      if (!line) continue
+      try {
+        const record = JSON.parse(line)
+        if (record?.ready === true) ready = true
+        else if (typeof record?.path === 'string') paths.push(record.path)
+        else malformed++
+      } catch {
+        malformed++
+      }
+    }
+    return {
+      ready,
+      paths,
+      malformed,
+      truncated: reportTranscript.length === 4096,
     }
   }
   try {
@@ -133,6 +158,11 @@ async function run(
       const stream = subprocess.stdio[report.fd]
       if (stream && 'readable' in stream) {
         report.attach(stream)
+        if (options.traceReport)
+          stream.on('data', chunk => {
+            if (reportTranscript.length >= 4096) return
+            reportTranscript = (reportTranscript + String(chunk)).slice(0, 4096)
+          })
         if (options.reportMode === 'disconnect') {
           stream.once('data', () => {
             reportDropped = true
@@ -157,6 +187,7 @@ async function run(
     return {
       code,
       entries: await wrapped.diagnostics?.finish(),
+      reportTrace: reportTrace(),
       reportDropped,
       ...capturedOutput(),
       elapsedMs: performance.now() - started,
@@ -205,6 +236,27 @@ for result in (libc.prctl(38, 1, 0, 0, 0), libc.prctl(22, 2, c.byref(prog), 0, 0
 os.execv(sys.argv[1], sys.argv[1:])
 `
 
+// The exit sentinel requires a denial from the actual target syscall, not
+// just a nonzero shell redirection. The absolute checkpoint is diagnostic:
+// if it arrives but the relative target does not, inspect cwd resolution.
+const deniedWriteProbe = `
+import errno, os
+
+def expect_denied(path, unexpected_success, unexpected_error):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as e:
+        if e.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+            raise SystemExit(unexpected_error) from e
+    else:
+        os.close(fd)
+        raise SystemExit(unexpected_success)
+
+expect_denied("target", 47, 50)
+expect_denied(os.path.join(os.getcwd(), "absolute-checkpoint"), 51, 52)
+raise SystemExit(31)
+`
+
 for (const network of [false, true]) {
   test.skipIf(!enabled || process.platform !== 'linux')(
     `live Linux trusted diagnostics (network=${network}) preserve policy and isolate identical commands`,
@@ -237,7 +289,7 @@ for attempt in range(20):
     except OSError: time.sleep(0.05)
 else: raise SystemExit(48)' || exit 48; `
         : ''
-      const command = `test ! -e /proc/self/fd/4 && test ! -e /proc/self/fd/5 || exit 45; ${network ? '!' : ''} ${socketProbe} || exit 46; ${bridgeProbe}( : > target ) 2>/dev/null && exit 47; exit 31`
+      const command = `test ! -e /proc/self/fd/4 && test ! -e /proc/self/fd/5 || exit 45; ${network ? '!' : ''} ${socketProbe} || exit 46; ${bridgeProbe}exec /usr/bin/python3 -B -c '${deniedWriteProbe}'`
       const wrap = (text: string) =>
         network
           ? manager.wrapWithSandboxDiagnostics(text, '/bin/sh')
@@ -272,14 +324,15 @@ else: raise SystemExit(48)' || exit 48; `
           wrappedCount++
           expect(wrapped.linuxReport?.fd).toBe(4)
           expect(wrapped.linuxReport?.helperFd).toBe(5)
-          running.push(run(wrapped, dir, launch))
+          running.push(run(wrapped, dir, launch, { traceReport: true }))
         }
         const results = await Promise.all(running)
         for (const [index, result] of results.entries()) {
           const path = join(dirs[index]!, 'target')
           expect(existsSync(path)).toBe(false)
-          expect(result.code, 'production Linux diagnostics').toBe(31)
-          expect(result.entries).toContainEqual({
+          const phase = `production Linux diagnostics (network=${network}, cwd=${dirs[index]}): wire=${JSON.stringify(result.reportTrace)}`
+          expect(result.code, phase).toBe(31)
+          expect(result.entries, phase).toContainEqual({
             path,
             access: 'write',
             quality: 'possible-blocked-write',
