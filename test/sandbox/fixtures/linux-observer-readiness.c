@@ -19,6 +19,8 @@ int __wrap_ioctl(int fd, unsigned long request, ...) {
 #elif defined(SRT_TEST_DEADLINE)
         /* Longer than the test watchdog; only the startup deadline should
          * interrupt this simulated stuck reply. */
+        static const char waiting[] = "test: waiting for observer probe deadline\n";
+        (void)!write(STDERR_FILENO, waiting, sizeof(waiting) - 1);
         if (poll(NULL, 0, 30000) != -1 || errno != EINTR) {
             errno = EIO;
             return -1;

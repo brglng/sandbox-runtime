@@ -2,14 +2,13 @@ import { expect, test } from 'bun:test'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
 import {
-  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   realpathSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,7 +36,6 @@ async function run(
   const data = launch?.takeWorkloadData()
   const report = wrapped.linuxReport
   const shell = launch?.shell ?? '/bin/sh'
-  const shellArgs = ['-c', `exec ${wrapped.command}`]
   const fault = options.observerFault
   // The combined sandbox has bridge descendants. Do not make the fault
   // case's completion depend on when those descendants close output pipes.
@@ -47,14 +45,31 @@ async function run(
   const outputPaths = capture
     ? ([join(capture, 'stdout'), join(capture, 'stderr')] as const)
     : undefined
-  const outputFds: number[] = []
+  // The trusted outer shell owns opening and inheriting these descriptors;
+  // the harness never passes raw descriptor numbers to child_process.
+  const shellArgs = outputPaths
+    ? [
+        '-c',
+        `exec >"$1" 2>"$2"\nexec ${wrapped.command}`,
+        'srt-live-test',
+        ...outputPaths,
+      ]
+    : ['-c', `exec ${wrapped.command}`]
   let child: ChildProcess | undefined
   let watchdog: ReturnType<typeof setTimeout> | undefined
   let reportDropped = false
+  let phase = 'preparing launcher'
+  const transfers = new Set<string>()
   const started = performance.now()
+  function capturedOutput() {
+    return {
+      stdout: outputPaths ? readFileSync(outputPaths[0], 'utf8') : '',
+      stderr: outputPaths ? readFileSync(outputPaths[1], 'utf8') : '',
+    }
+  }
   try {
     for (const path of outputPaths ?? [])
-      outputFds.push(openSync(path, 'wx', 0o600))
+      writeFileSync(path, '', { flag: 'wx', mode: 0o600 })
     // The source gate alone substitutes a linked fault fixture. Load it
     // before spawning so a missing fixture cannot leave a child behind.
     const faultHelper =
@@ -76,8 +91,8 @@ async function run(
         env: launch?.env,
         stdio: [
           'ignore',
-          outputFds[0] ?? 'ignore',
-          outputFds[1] ?? 'inherit',
+          'ignore',
+          'inherit',
           ...(data ? ['pipe' as const] : []),
           ...(report
             ? [
@@ -98,22 +113,20 @@ async function run(
       // for close events on auxiliary descriptors owned by descendants.
       subprocess.once(fault ? 'exit' : 'close', resolve)
       if (fault)
-        watchdog = setTimeout(() => {
-          const stderr = outputPaths
-            ? readFileSync(outputPaths[1], 'utf8').trim()
-            : ''
-          reject(
-            new Error(
-              `observer fault ${fault}: launcher did not exit within 8s (${stderr || 'no stderr'})`,
-            ),
-          )
-        }, 8_000)
+        watchdog = setTimeout(
+          () => reject(new Error('launcher did not exit within 8s')),
+          8_000,
+        )
     })
     if (data) {
       const stream = subprocess.stdio.at(3)
       if (!stream || !('writable' in stream))
         throw new Error('Missing workload pipe')
-      stream.on('error', () => {})
+      stream.on('error', error =>
+        transfers.add(`workload pipe error: ${error.message}`),
+      )
+      if (fault)
+        stream.once('finish', () => transfers.add('workload pipe flushed'))
       stream.end(data)
     }
     if (report) {
@@ -130,27 +143,50 @@ async function run(
       const helper = subprocess.stdio.at(report.helperFd)
       if (!helper || !('writable' in helper))
         throw new Error('Missing helper pipe')
-      helper.on('error', () => {})
+      helper.on('error', error =>
+        transfers.add(`helper pipe error: ${error.message}`),
+      )
+      if (fault)
+        helper.once('finish', () => transfers.add('helper pipe flushed'))
       if (faultHelper) helper.end(faultHelper)
       else report.writeHelper(helper)
     }
+    phase = 'waiting for launcher exit'
     const code = await exited
+    phase = `draining report after launcher exit (${code})`
     return {
       code,
       entries: await wrapped.diagnostics?.finish(),
       reportDropped,
-      stdout: outputPaths ? readFileSync(outputPaths[0], 'utf8') : '',
-      stderr: outputPaths ? readFileSync(outputPaths[1], 'utf8') : '',
+      ...capturedOutput(),
       elapsedMs: performance.now() - started,
     }
+  } catch (error) {
+    if (!fault) throw error
+    let detail: string
+    try {
+      const { stdout, stderr } = capturedOutput()
+      detail = `stdout=${JSON.stringify(stdout.slice(-2048))}; stderr=${JSON.stringify(stderr.slice(-2048))}`
+    } catch (captureError) {
+      detail = `output unavailable: ${captureError}`
+    }
+    throw new Error(
+      `observer fault ${fault}: ${error} (${phase}; ${[...transfers].join(', ') || 'no pipe completion'}; ${detail})`,
+      { cause: error },
+    )
   } finally {
     clearTimeout(watchdog)
     if (child && child.exitCode === null && child.signalCode === null)
       child.kill('SIGKILL')
     child?.stdio.forEach(stream => stream?.destroy())
     wrapped.diagnostics?.cancel()
-    for (const fd of outputFds) closeSync(fd)
-    if (capture) rmSync(capture, { recursive: true, force: true })
+    if (capture) {
+      try {
+        rmSync(capture, { recursive: true, force: true })
+      } catch (error) {
+        console.error('observer fixture output cleanup:', error)
+      }
+    }
   }
 }
 
@@ -280,7 +316,7 @@ else: raise SystemExit(48)' || exit 48; `
           for (const fault of ['reject', 'deadline'] as const) {
             const marker = join(output, `execution-count-${fault}`)
             const failedProbe = await wrap(
-              `printf 'once\\n' >> '${marker}' || exit 49; ${command}`,
+              `printf 'test: fallback workload entered\\n'; printf 'once\\n' >> '${marker}' || exit 49; ${command}`,
             )
             wrappedCount++
             const fallback = await run(failedProbe, dirs[0]!, launch, {
