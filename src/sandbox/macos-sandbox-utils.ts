@@ -1052,10 +1052,12 @@ async function probeMacOSRegularFileReadGrants(): Promise<boolean> {
     // separate launcher control to prove this filesystem can create the link.
     if (
       !(await runRegularFileGrantProbe(
+        'hard-link-positive',
         '(version 1) (allow default)',
         `
       /bin/ln "$1" "$1.link" && [ "$1" -ef "$1.link" ] &&
-        /bin/rm "$1.link" && printf 'ok\\n'
+        /bin/rm "$1.link" || exit 29
+      printf 'ok\\n'
     `,
         [sibling],
       ))
@@ -1081,15 +1083,16 @@ async function probeMacOSRegularFileReadGrants(): Promise<boolean> {
     const controls = `
       [ "$(/bin/cat "$2")" = fixture ] || exit 10
       printf 'control' >> "$2" || exit 11
-      if /bin/cat "$3"; then exit 12; fi
+      if /bin/cat "$3" >/dev/null; then exit 12; fi
       [ "$(/bin/cat "$4")" = fixture ] || exit 19
     `
     const paths = [grant, sibling, deniedFile, legacyException, grantDirectory]
     const baseline = await runRegularFileGrantProbe(
+      'baseline-denies',
       profile(false),
       controls +
         `
-      if /bin/cat "$1"; then exit 13; fi
+      if /bin/cat "$1" >/dev/null; then exit 13; fi
       printf 'ok\\n'
     `,
       paths,
@@ -1097,6 +1100,7 @@ async function probeMacOSRegularFileReadGrants(): Promise<boolean> {
     if (!baseline) return false
     writeFileSync(sibling, 'fixture')
     return await runRegularFileGrantProbe(
+      'regular-file-grant',
       profile(true),
       controls +
         `
@@ -1115,7 +1119,7 @@ async function probeMacOSRegularFileReadGrants(): Promise<boolean> {
       [ "$(/bin/cat "$1")" = fixture ] || exit 26
       printf 'ready\\n'
       read -r token && [ "$token" = proceed ] || exit 16
-      if [ -d "$1" ] || /bin/cat "$1/child"; then exit 17; fi
+      if [ -d "$1" ] || /bin/cat "$1/child" >/dev/null; then exit 17; fi
       if (printf changed >> "$1/child"); then exit 18; fi
       printf 'ok\\n'
     `,
@@ -1128,6 +1132,9 @@ async function probeMacOSRegularFileReadGrants(): Promise<boolean> {
       },
     )
   } catch {
+    logForDebugging(
+      'Seatbelt regular-file read grant probe: fixture setup failed',
+    )
     return false
   } finally {
     if (temp) {
@@ -1140,7 +1147,31 @@ async function probeMacOSRegularFileReadGrants(): Promise<boolean> {
   }
 }
 
+const regularFileGrantProbeControls: Readonly<Record<number, string>> = {
+  10: 'allowed sibling read',
+  11: 'allowed sibling write',
+  12: 'hard-denied neighboring read',
+  13: 'unapproved file read',
+  14: 'approved regular-file read',
+  15: 'approved file write denial',
+  16: 'replacement handshake',
+  17: 'replacement directory and descendant read denial',
+  18: 'replacement descendant write denial',
+  19: 'legacy exception read',
+  20: 'approved file hard-link denial',
+  21: 'sibling move fixture creation',
+  22: 'allowed sibling move and unlink',
+  23: 'approved file move denial',
+  24: 'approved file ancestor move denial',
+  25: 'approved file unlink denial',
+  26: 'approved file intact after denied operations',
+  27: 'absence of denied hard link',
+  28: 'allowed sibling directory move',
+  29: 'allowed hard-link control',
+}
+
 function runRegularFileGrantProbe(
+  stage: 'hard-link-positive' | 'baseline-denies' | 'regular-file-grant',
   profile: string,
   script: string,
   paths: string[],
@@ -1167,19 +1198,19 @@ function runRegularFileGrantProbe(
     const expected = replaceGrant ? 'ready\nok\n' : 'ok\n'
     let output = ''
     let replaced = false
-    let failed = false
-    const stop = () => {
-      failed = true
+    let failure: string | undefined
+    const stop = (reason: string) => {
+      failure ??= reason
       child.kill('SIGKILL')
     }
-    const timer = setTimeout(stop, 3000)
-    child.on('error', stop)
-    child.stdin.on('error', stop)
+    const timer = setTimeout(() => stop('timed out'), 3000)
+    child.on('error', () => stop('could not execute sandbox-exec'))
+    child.stdin.on('error', () => stop('replacement handshake failed'))
     child.stdout.on('data', (chunk: Buffer) => {
-      if (failed) return
-      output += chunk.toString('utf8')
+      if (failure) return
+      output += chunk.toString('utf8', 0, expected.length + 1)
       if (!expected.startsWith(output)) {
-        stop()
+        stop('unexpected control output')
         return
       }
       if (replaceGrant && !replaced && output === 'ready\n') {
@@ -1188,13 +1219,21 @@ function runRegularFileGrantProbe(
           replaceGrant()
           child.stdin.end('proceed\n')
         } catch {
-          stop()
+          stop('could not replace probe fixture')
         }
       }
     })
     child.on('close', code => {
       clearTimeout(timer)
-      resolve(!failed && code === 0 && output === expected)
+      const passed = !failure && code === 0 && output === expected
+      if (!passed) {
+        const control =
+          code === null ? undefined : regularFileGrantProbeControls[code]
+        logForDebugging(
+          `Seatbelt regular-file read grant probe (${stage}): ${control ?? failure ?? 'sandbox-exec or control did not complete'}`,
+        )
+      }
+      resolve(passed)
     })
   })
 }

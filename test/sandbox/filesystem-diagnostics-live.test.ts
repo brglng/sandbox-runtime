@@ -104,6 +104,19 @@ for (const network of [false, true]) {
             network: { allowedDomains: ['example.com'], deniedDomains: [] },
             filesystem,
           })
+        // A namespace failure before this exit sentinel is not specific to
+        // the diagnostics helper. Keep the confinement checks below separate.
+        const baseline = await (network
+          ? manager.wrapWithSandboxDiagnostics('exit 31', '/bin/sh')
+          : manager.wrapWithFilesystemOnlyDiagnostics(
+              'exit 31',
+              '/bin/sh',
+              filesystem,
+            ))
+        wrappedCount++
+        expect(baseline.linuxReport).toBeUndefined()
+        const baselineResult = await run(baseline, dirs[0]!, launch)
+
         const running: Array<ReturnType<typeof run>> = []
         for (const dir of dirs) {
           const wrapped = await wrap(command)
@@ -113,10 +126,11 @@ for (const network of [false, true]) {
           running.push(run(wrapped, dir, launch))
         }
         const results = await Promise.all(running)
+        expect(baselineResult.code, 'ordinary trusted Linux launch').toBe(31)
         for (const [index, result] of results.entries()) {
           const path = join(dirs[index]!, 'target')
           expect(existsSync(path)).toBe(false)
-          expect(result.code).toBe(31)
+          expect(result.code, 'private Linux diagnostics fixture').toBe(31)
           expect(result.entries).toContainEqual({
             path,
             access: 'write',

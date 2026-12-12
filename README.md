@@ -825,6 +825,11 @@ system log access, run the benign live checks:
 SRT_VERIFY_FILESYSTEM_DIAGNOSTICS=1 npx --yes bun test test/sandbox/filesystem-diagnostics-live.test.ts
 ```
 
+The combined Linux experiment is not verified. A nested user-namespace map
+failure can occur during helper setup even if the ordinary trusted launcher
+passes. Keep this live check mandatory: do not relax descriptor protection or
+add privileges to make the experimental fixture pass.
+
 ### Advanced: Bring Your Own Proxy
 
 For more sophisticated network filtering, you can configure the sandbox to use your own proxy instead of the built-in ones. This enables:
