@@ -22,10 +22,14 @@ jobs:
             runner: ubuntu-24.04-arm
             os: linux
           - arch: x86-64
-            runner: macos-15-large
+            runner: >-
+              ${{ github.ref == 'refs/heads/release/file-only-grants'
+              && 'macos-15-intel' || 'macos-15-large' }}
             os: macos
           - arch: arm64
-            runner: macos-14
+            runner: >-
+              ${{ github.ref == 'refs/heads/release/file-only-grants'
+              && 'macos-15' || 'macos-14' }}
             os: macos
           # Windows legs build srt-win, run the Rust smoke scripts,
           # then the TS integration suite (test/sandbox/winsrt.test.ts).
@@ -167,6 +171,7 @@ jobs:
         if: matrix.os == 'macos' && github.ref == 'refs/heads/release/file-only-grants'
         env:
           SRT_REQUIRE_MACOS_REGULAR_FILE_READ_GRANTS: '1'
+          SRT_DEBUG: '1'
         run: bun test test/sandbox/macos-regular-file-read-grants.test.ts
 
       - name: Test private Linux diagnostics fixture (release validation)
@@ -232,5 +237,14 @@ jobs:
               npm ci
               npm run build:seccomp
               npm run build
+              echo "Docker namespace baseline (not the runtime gate):"
+              uname -rm
+              bwrap --version
+              if bwrap --unshare-user --unshare-net --ro-bind / / \
+                /usr/bin/unshare --user --map-root-user /bin/true; then
+                echo "Nested user namespace map control passed"
+              else
+                echo "Nested user namespace map control failed (exit $?)"
+              fi
               bun test test/docker-weak-sandbox.test.ts
             '
