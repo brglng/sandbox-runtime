@@ -40,6 +40,10 @@ import {
   cleanupBwrapMountPoints,
 } from './linux-sandbox-utils.js'
 import {
+  resolveTrustedLinuxLauncher,
+  type TrustedLinuxLauncher,
+} from './trusted-linux-launcher.js'
+import {
   wrapCommandWithSandboxMacOS,
   startMacOSSandboxLogMonitor,
 } from './macos-sandbox-utils.js'
@@ -202,7 +206,10 @@ export interface ISandboxManager {
   reset(): Promise<void>
 }
 
-function createManager(legacySingleton: boolean): ISandboxManager {
+function createManager(
+  legacySingleton: boolean,
+  trustedLauncher?: TrustedLinuxLauncher,
+): ISandboxManager {
   // ============================================================================
   // Private Session State
   // ============================================================================
@@ -797,6 +804,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
             httpProxyPort,
             socksProxyPort,
             config.socatPath,
+            trustedLauncher,
           )
         }
 
@@ -852,12 +860,16 @@ function createManager(legacySingleton: boolean): ISandboxManager {
 
     const platform = getPlatform()
     if (platform === 'linux') {
-      const linuxDeps = checkLinuxDependencies({
-        seccompConfig: config?.seccomp,
-        bwrapPath: config?.bwrapPath,
-        socatPath: config?.socatPath,
-        enableWeakerNestedSandbox: config?.enableWeakerNestedSandbox,
-      })
+      const linuxDeps = checkLinuxDependencies(
+        {
+          seccompConfig: config?.seccomp,
+          bwrapPath: config?.bwrapPath,
+          socatPath: config?.socatPath,
+          enableWeakerNestedSandbox:
+            !trustedLauncher && config?.enableWeakerNestedSandbox,
+        },
+        trustedLauncher,
+      )
       errors.push(...linuxDeps.errors)
       warnings.push(...linuxDeps.warnings)
     } else if (platform === 'windows') {
@@ -1303,6 +1315,19 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         ? (customConfig.filesystem.disabled ?? false)
         : (config?.filesystem.disabled ?? false)
 
+    const filesystemConfig = customConfig?.filesystem ?? config?.filesystem
+    const exactFilesystem = filesystemConfig?.macOSExactFilesystem && {
+      denyRead: [...filesystemConfig.denyRead],
+      denyWrite: [...filesystemConfig.denyWrite],
+      allowRead: [...(filesystemConfig.allowRead ?? [])],
+      allowWrite: [...filesystemConfig.allowWrite],
+      allowReadFiles: [...filesystemConfig.macOSExactFilesystem.allowReadFiles],
+    }
+    if (exactFilesystem && (platform !== 'macos' || fsDisabled)) {
+      throw new Error(
+        'Exact filesystem policy requires macOS filesystem enforcement',
+      )
+    }
     if (!fsDisabled && (platform === 'macos' || platform === 'linux')) {
       ensureSandboxTempDirectory(DEFAULT_SANDBOX_TMPDIR)
     }
@@ -1324,7 +1349,17 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     // stripping is harmless there).
     let writeConfig: FsWriteRestrictionConfig | undefined
     let readConfig: FsReadRestrictionConfig | undefined
-    if (!fsDisabled) {
+    if (
+      exactFilesystem &&
+      (mitmCA ||
+        credentialRestrictions.denyReadPaths.length ||
+        credentialRestrictions.maskedFileBinds.length)
+    ) {
+      throw new Error(
+        'Exact macOS filesystem policy cannot be combined with additional file policy',
+      )
+    }
+    if (!fsDisabled && !exactFilesystem) {
       const stripWriteGlobs = (paths: string[]): string[] =>
         paths
           .map(p => removeTrailingGlobSuffix(p))
@@ -1344,17 +1379,13 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       )
       writeConfig = {
         allowOnly: [...getDefaultWritePaths(), ...userAllowWrite],
-        denyWithinAllow: stripWriteGlobs(
-          customConfig?.filesystem?.denyWrite ??
-            config?.filesystem.denyWrite ??
-            [],
-        ),
+        denyWithinAllow: stripWriteGlobs(filesystemConfig?.denyWrite ?? []),
       }
 
       // Credential deny paths are unioned with the caller's denyRead — never
       // replacing it — so explicit filesystem restrictions always survive.
       const rawDenyRead = unionDenyReadPaths(
-        customConfig?.filesystem?.denyRead ?? config?.filesystem.denyRead ?? [],
+        filesystemConfig?.denyRead ?? [],
         credentialRestrictions,
       )
       const expandedDenyRead: string[] = []
@@ -1439,6 +1470,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           caCertPath: mitmCA?.trustBundlePath,
           readConfig,
           writeConfig,
+          exactFilesystem,
           unsetEnvVars: credentialRestrictions.unsetEnvVars,
           setEnvVars: credentialRestrictions.setEnvVars,
           maskedFileBinds: credentialRestrictions.maskedFileBinds,
@@ -1482,13 +1514,15 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           setEnvVars: credentialRestrictions.setEnvVars,
           maskedFileBinds: credentialRestrictions.maskedFileBinds,
           maskedFileStoreDir: credentialRestrictions.maskedFileStoreDir,
-          enableWeakerNestedSandbox: getEnableWeakerNestedSandbox(),
+          enableWeakerNestedSandbox:
+            !trustedLauncher && getEnableWeakerNestedSandbox(),
           allowAllUnixSockets: filesystemOnly || getAllowAllUnixSockets(),
           binShell,
           seccompConfig: getSeccompConfig(),
           bwrapPath: config?.bwrapPath,
           socatPath: config?.socatPath,
           observeSocketPath: linuxMonitor?.observeSocketPath,
+          trustedLauncher,
         })
 
       case 'windows':
@@ -1549,6 +1583,10 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     abortSignal?: AbortSignal,
     cwd?: string,
   ): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }> {
+    if (trustedLauncher)
+      throw new Error(
+        'Trusted Linux manager requires the separate host shell and environment',
+      )
     const platform = getPlatform()
 
     if (platform === 'windows') {
@@ -2119,6 +2157,23 @@ function createManager(legacySingleton: boolean): ISandboxManager {
 /** Create an independent macOS/Linux sandbox session with its own policy and proxies. */
 export function createSandboxManager(): ISandboxManager {
   return createManager(false)
+}
+
+export function createTrustedLinuxSandboxManager(
+  workloadEnvironment?: NodeJS.ProcessEnv,
+) {
+  const launcher = resolveTrustedLinuxLauncher(workloadEnvironment)
+  return {
+    manager: createManager(false, launcher),
+    shell: launcher.shell,
+    env: launcher.env,
+    assertUnchanged: launcher.assertUnchanged,
+    takeWorkloadData() {
+      const data = launcher.workloadData
+      launcher.workloadData = undefined
+      return data
+    },
+  }
 }
 
 /** Backwards-compatible process-wide manager, including Windows support. */

@@ -716,6 +716,13 @@ export const FilesystemConfigSchema = z.object({
         'is trusted with full host filesystem access. Network and credential-env restrictions ' +
         'still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
     ),
+  macOSExactFilesystem: z
+    .object({ allowReadFiles: z.array(filesystemPathSchema) })
+    .optional()
+    .describe(
+      'Render only caller-validated canonical absolute literal filesystem paths on macOS. ' +
+        'No implicit write paths are added. allowReadFiles is for intentional exact-file read exceptions.',
+    ),
   denyRead: z.array(filesystemPathSchema).describe('Paths denied for reading'),
   allowRead: z
     .array(filesystemPathSchema)

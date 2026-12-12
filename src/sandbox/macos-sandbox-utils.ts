@@ -1,8 +1,8 @@
 import { quote } from '../utils/shell-quote.js'
 import { spawn } from 'child_process'
+import { accessSync, constants, statSync } from 'node:fs'
 import * as path from 'path'
 import { logForDebugging } from '../utils/debug.js'
-import { whichSync } from '../utils/which.js'
 import {
   normalizePathForSandbox,
   generateProxyEnvVars,
@@ -17,6 +17,99 @@ import type {
   FsWriteRestrictionConfig,
 } from './sandbox-schemas.js'
 import type { IgnoreViolationsConfig } from './sandbox-config.js'
+
+export const supportsTrustedMacOSBootstrap = true
+export const supportsMacOSExactFilesystem = true
+
+type ExactFilesystem = {
+  denyRead: readonly string[]
+  denyWrite: readonly string[]
+  allowRead: readonly string[]
+  allowWrite: readonly string[]
+  allowReadFiles: readonly string[]
+}
+
+function generateExactFileRules(fs: ExactFilesystem, logTag: string): string[] {
+  for (const entry of [
+    ...fs.denyRead,
+    ...fs.denyWrite,
+    ...fs.allowRead,
+    ...fs.allowWrite,
+    ...fs.allowReadFiles,
+  ]) {
+    if (
+      !entry.startsWith('/') ||
+      path.posix.resolve(entry) !== entry ||
+      containsGlobChars(entry) ||
+      [...entry].some(
+        char =>
+          char === '\\' ||
+          char.charCodeAt(0) < 32 ||
+          char.charCodeAt(0) === 127,
+      )
+    )
+      throw new Error(
+        'Exact macOS filesystem policy requires normalized absolute literal paths',
+      )
+  }
+  const within = (entry: string, root: string) =>
+    entry === root || isStrictDescendant(entry, root)
+  const denyWrite = [...new Set([...fs.denyRead, ...fs.denyWrite])]
+  if (
+    denyWrite.includes('/') ||
+    fs.allowRead.some(entry => fs.denyRead.some(root => within(entry, root))) ||
+    fs.allowWrite.some(entry => denyWrite.some(root => within(entry, root))) ||
+    fs.allowReadFiles.some(
+      entry =>
+        !fs.denyRead.some(root => root === path.posix.dirname(entry)) ||
+        fs.denyRead.some(
+          root =>
+            within(root, entry) ||
+            (within(entry, root) && root !== path.posix.dirname(entry)),
+        ),
+    )
+  ) {
+    throw new Error(
+      'Overlapping exact macOS filesystem rules are not representable',
+    )
+  }
+  const rules = (
+    action: string,
+    op: string,
+    paths: readonly string[],
+    matcher = 'subpath',
+  ) => paths.map(entry => `(${action} ${op} (${matcher} ${escapePath(entry)}))`)
+  // Broad allowances go first. Only explicit exact-file reads and directory
+  // metadata may follow the read denies. Never reopen protected moves.
+  return [
+    '(allow file-read*)',
+    ...rules('allow', 'file-read*', fs.allowRead),
+    ...rules('deny', 'file-read*', fs.denyRead),
+    ...rules('allow', 'file-read*', fs.allowReadFiles, 'literal'),
+    ...(fs.denyRead.length
+      ? ['(allow file-read-metadata (vnode-type DIRECTORY))']
+      : []),
+    ...rules('allow', 'file-write*', fs.allowWrite),
+    ...rules('deny', 'file-write*', denyWrite),
+    ...generateMoveBlockingRules(denyWrite, logTag),
+  ]
+}
+
+function resolveSandboxShell(shell: string): string | undefined {
+  const candidates = path.isAbsolute(shell)
+    ? [shell]
+    : (process.env.PATH ?? '/usr/bin:/bin')
+        .split(path.delimiter)
+        .map(directory => path.resolve(directory, shell))
+  return candidates.find(candidate => {
+    try {
+      accessSync(candidate, constants.X_OK)
+      return statSync(candidate).isFile()
+    } catch {
+      return false
+    }
+  })
+}
 
 export interface MacOSSandboxParams {
   command: string
@@ -34,6 +127,7 @@ export interface MacOSSandboxParams {
   allowMachLookup?: string[]
   readConfig: FsReadRestrictionConfig | undefined
   writeConfig: FsWriteRestrictionConfig | undefined
+  exactFilesystem?: ExactFilesystem
   /** Environment variable names to unset for the sandboxed child (env -u) */
   unsetEnvVars?: string[]
   /** Environment variables to set for the sandboxed child (env NAME=VALUE) */
@@ -104,20 +198,18 @@ function getAncestorDirectories(pathStr: string): string[] {
  * not-yet-existing protected path (or one of its ancestors) with an
  * attacker-controlled symlink.
  *
- * @param pathPatterns - Array of path patterns to protect (can include globs)
+ * @param denyPaths - Prepared path patterns to protect (can include globs)
  * @param logTag - Log tag for sandbox violations
  * @returns Array of sandbox profile rule lines
  */
 function generateMoveBlockingRules(
-  pathPatterns: string[],
+  denyPaths: readonly string[],
   logTag: string,
 ): string[] {
   const rules: string[] = []
   const ops = ['file-write-unlink', 'file-write-create'] as const
 
-  for (const pathPattern of pathPatterns) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
-
+  for (const normalizedPath of denyPaths) {
     if (containsGlobChars(normalizedPath)) {
       // Use regex matching for glob patterns
       const regexPattern = globToRegex(normalizedPath)
@@ -231,10 +323,9 @@ function generateReadRules(
   // Start by allowing everything
   rules.push(`(allow file-read*)`)
 
+  const denyPaths = config.denyOnly.map(normalizePathForSandbox)
   // Then deny specific paths
-  for (const pathPattern of config.denyOnly || []) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
-
+  for (const normalizedPath of denyPaths) {
     if (normalizedPath === '/') deniesRoot = true
 
     if (containsGlobChars(normalizedPath)) {
@@ -290,8 +381,7 @@ function generateReadRules(
   // when its static base directory is the allowed subpath or lies under it
   // (e.g. `/work/**/*.pem` under `/work`); a broader glob such as
   // `/Users/**` stays overridden by a narrower allow.
-  for (const denyPath of config.denyOnly || []) {
-    const normalized = normalizePathForSandbox(denyPath)
+  for (const normalized of denyPaths) {
     if (containsGlobChars(normalized)) {
       const baseDir = globBaseDir(normalized)
       if (
@@ -322,12 +412,12 @@ function generateReadRules(
   // directory (e.g. /Users, /Users/chris) even if only a subdirectory like
   // ~/.local is in allowWithinDeny. This only allows metadata reads on
   // directories — not listing contents (readdir) or reading files.
-  if (config.denyOnly.length > 0) {
+  if (denyPaths.length > 0) {
     rules.push(`(allow file-read-metadata`, `  (vnode-type DIRECTORY))`)
   }
 
   // Block file movement to prevent bypass via mv/rename
-  rules.push(...generateMoveBlockingRules(config.denyOnly || [], logTag))
+  rules.push(...generateMoveBlockingRules(denyPaths, logTag))
 
   // Re-allow file-write-unlink / file-write-create for paths that are explicitly
   // write-allowed. The move-blocking rules above emit broad
@@ -404,11 +494,9 @@ function generateWriteRules(
     }
   }
 
-  const denyPaths = config.denyWithinAllow || []
+  const denyPaths = config.denyWithinAllow.map(normalizePathForSandbox)
 
-  for (const pathPattern of denyPaths) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
-
+  for (const normalizedPath of denyPaths) {
     if (containsGlobChars(normalizedPath)) {
       // Use regex matching for glob patterns
       const regexPattern = globToRegex(normalizedPath)
@@ -439,6 +527,7 @@ function generateWriteRules(
 function generateSandboxProfile({
   readConfig,
   writeConfig,
+  exactFilesystem,
   httpProxyPort,
   socksProxyPort,
   needsNetworkRestriction,
@@ -456,6 +545,7 @@ function generateSandboxProfile({
 }: {
   readConfig: FsReadRestrictionConfig | undefined
   writeConfig: FsWriteRestrictionConfig | undefined
+  exactFilesystem?: ExactFilesystem
   httpProxyPort?: number
   socksProxyPort?: number
   needsNetworkRestriction: boolean
@@ -640,12 +730,16 @@ function generateSandboxProfile({
     '(allow file-ioctl (literal "/dev/dtracehelper"))',
     '(allow file-ioctl (literal "/dev/tty"))',
     '',
-    '(allow file-ioctl file-read-data file-write-data',
-    '  (require-all',
-    '    (literal "/dev/null")',
-    '    (vnode-type CHARACTER-DEVICE)',
-    '  )',
-    ')',
+    ...(exactFilesystem
+      ? []
+      : [
+          '(allow file-ioctl file-read-data file-write-data',
+          '  (require-all',
+          '    (literal "/dev/null")',
+          '    (vnode-type CHARACTER-DEVICE)',
+          '  )',
+          ')',
+        ]),
     '',
   ]
 
@@ -746,17 +840,16 @@ function generateSandboxProfile({
   }
   profile.push('')
 
-  // Read rules
-  // Pass write-allowed paths so that move-blocking deny rules in the read section
-  // can be overridden for paths where file deletion should be permitted.
-  const writeAllowPaths = writeConfig?.allowOnly
-  profile.push('; File read')
-  profile.push(...generateReadRules(readConfig, logTag, writeAllowPaths))
-  profile.push('')
-
-  // Write rules
-  profile.push('; File write')
-  profile.push(...generateWriteRules(writeConfig, logTag))
+  if (exactFilesystem) {
+    profile.push(...generateExactFileRules(exactFilesystem, logTag))
+  } else {
+    profile.push(
+      '; File read',
+      ...generateReadRules(readConfig, logTag, writeConfig?.allowOnly),
+      '',
+    )
+    profile.push('; File write', ...generateWriteRules(writeConfig, logTag))
+  }
 
   // Pseudo-terminal (pty) support
   if (allowPty) {
@@ -858,6 +951,7 @@ export function wrapCommandWithSandboxMacOS(
     allowMachLookup,
     readConfig: readConfigIn,
     writeConfig,
+    exactFilesystem,
     unsetEnvVars,
     setEnvVars,
     maskedFileBinds,
@@ -889,11 +983,17 @@ export function wrapCommandWithSandboxMacOS(
     }
   }
 
-  // Determine if we have restrictions to apply
-  // Read: denyOnly pattern - empty array means no restrictions
-  // Write: allowOnly pattern - undefined means no restrictions, any config means restrictions
-  const hasReadRestrictions = readConfig && readConfig.denyOnly.length > 0
-  const hasWriteRestrictions = writeConfig !== undefined
+  if (
+    exactFilesystem &&
+    (readConfig || writeConfig || allowPty || caCertPath)
+  ) {
+    throw new Error(
+      'Exact macOS filesystem policy cannot be combined with additional file policy',
+    )
+  }
+  const hasReadRestrictions = (readConfig?.denyOnly.length ?? 0) > 0
+  const hasWriteRestrictions =
+    writeConfig !== undefined || exactFilesystem !== undefined
   const hasEnvRestrictions =
     (unsetEnvVars !== undefined && unsetEnvVars.length > 0) ||
     (setEnvVars !== undefined && Object.keys(setEnvVars).length > 0)
@@ -913,6 +1013,7 @@ export function wrapCommandWithSandboxMacOS(
   const profile = generateSandboxProfile({
     readConfig,
     writeConfig,
+    exactFilesystem,
     httpProxyPort,
     socksProxyPort,
     needsNetworkRestriction,
@@ -960,7 +1061,7 @@ export function wrapCommandWithSandboxMacOS(
   // Use the user's shell (zsh, bash, etc.) to ensure aliases/snapshots work
   // Resolve the full path to the shell binary
   const shellName = binShell || 'bash'
-  const shell = whichSync(shellName)
+  const shell = resolveSandboxShell(shellName)
   if (!shell) {
     throw new Error(`Shell '${shellName}' not found in PATH`)
   }
@@ -976,10 +1077,9 @@ export function wrapCommandWithSandboxMacOS(
     ([name, value]) => `${name}=${value}`,
   )
 
-  // Use `env` command to set environment variables - each VAR=value is a separate
-  // argument that quote() escapes properly, avoiding shell quoting issues
+  // The launcher runs before Seatbelt; never resolve it from the child's PATH.
   const wrappedCommand = quote([
-    'env',
+    '/usr/bin/env',
     ...unsetEnvArgs,
     ...setEnvArgs,
     ...proxyEnvArgs,
@@ -1030,7 +1130,7 @@ export function startMacOSSandboxLogMonitor(
 
   // Stream and filter kernel logs for all sandbox violations
   // We can't filter by specific logTag since it's dynamic per command
-  const logProcess = spawn('log', [
+  const logProcess = spawn('/usr/bin/log', [
     'stream',
     '--predicate',
     `(eventMessage ENDSWITH "${sessionSuffix}")`,

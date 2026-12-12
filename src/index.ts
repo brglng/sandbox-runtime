@@ -2,6 +2,7 @@
 export {
   SandboxManager,
   createSandboxManager,
+  createTrustedLinuxSandboxManager,
   type ISandboxManager,
 } from './sandbox/sandbox-manager.js'
 export { SandboxViolationStore } from './sandbox/sandbox-violation-store.js'
@@ -44,8 +45,16 @@ export type {
 } from './sandbox/request-filter.js'
 
 // Platform-specific utilities
-export type { SandboxViolationEvent } from './sandbox/macos-sandbox-utils.js'
+export {
+  supportsMacOSExactFilesystem,
+  supportsTrustedMacOSBootstrap,
+  type SandboxViolationEvent,
+} from './sandbox/macos-sandbox-utils.js'
 export { type SandboxDependencyCheck } from './sandbox/linux-sandbox-utils.js'
+export {
+  supportsPrivateLinuxWorkloadEnvironment,
+  supportsTrustedLinuxBootstrap,
+} from './sandbox/trusted-linux-launcher.js'
 
 // Windows install/status API
 export {

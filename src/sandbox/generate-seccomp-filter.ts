@@ -170,6 +170,17 @@ export function getApplySeccompBinaryPath(
   return result
 }
 
+export function getBundledApplySeccompPath(): string | undefined {
+  return getLocalSeccompPaths('apply-seccomp').find(candidate => {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK)
+      return fs.lstatSync(candidate).isFile()
+    } catch {
+      return false
+    }
+  })
+}
+
 function findApplySeccompPath(seccompBinaryPath?: string): string | null {
   // Check explicit path first (highest priority)
   if (seccompBinaryPath) {

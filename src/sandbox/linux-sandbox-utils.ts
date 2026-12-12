@@ -19,6 +19,12 @@ import type {
 } from './sandbox-schemas.js'
 import { getApplySeccompBinaryPath } from './generate-seccomp-filter.js'
 import type { SeccompConfig } from './sandbox-config.js'
+import type { TrustedLinuxLauncher } from './trusted-linux-launcher.js'
+import {
+  linuxWorkloadDataFd,
+  restoreLinuxWorkloadEnvironment,
+  serializeLinuxWorkloadEnvironment,
+} from './linux-workload-environment.js'
 
 export interface LinuxNetworkBridgeContext {
   httpSocketPath: string
@@ -65,6 +71,7 @@ export interface LinuxSandboxParams {
   bwrapPath?: string
   /** Absolute path to the socat binary (default: resolve "socat" via PATH) */
   socatPath?: string
+  trustedLauncher?: TrustedLinuxLauncher
   /** Filesystem unix socket bound by the Linux violation monitor. When set,
    *  the socket is bind-mounted into the sandbox and apply-seccomp is told
    *  (via SRT_OBSERVE_SOCK) to install a USER_NOTIF observation filter and
@@ -381,6 +388,10 @@ export type LinuxDependencyOptions = {
 // Probing spawns bwrap, so cache the result per resolved binary for the
 // lifetime of the process.
 const procMountProbeCache = new Map<string, boolean>()
+const trustedProcMountProbeCache = new Map<
+  string,
+  { identity: string; ok: boolean }
+>()
 
 /**
  * Probe whether bwrap can mount a private /proc with the same namespace flags
@@ -389,12 +400,21 @@ const procMountProbeCache = new Map<string, boolean>()
  * this fails with "Can't mount proc on /newroot/proc: Operation not
  * permitted", which otherwise surfaces cryptically on every command.
  */
-export function canMountPrivateProc(bwrapPath?: string): boolean {
-  const bwrap = bwrapPath ?? 'bwrap'
-  const cached = procMountProbeCache.get(bwrap)
-  if (cached !== undefined) return cached
+export function canMountPrivateProc(
+  bwrapPath?: string,
+  trusted?: TrustedLinuxLauncher,
+): boolean {
+  const bwrap = trusted?.bwrapPath ?? bwrapPath ?? 'bwrap'
+  if (trusted) {
+    trusted.assertUnchanged()
+    const cached = trustedProcMountProbeCache.get(bwrap)
+    if (cached?.identity === trusted.probeIdentity) return cached.ok
+  } else {
+    const cached = procMountProbeCache.get(bwrap)
+    if (cached !== undefined) return cached
+  }
 
-  const trueBin = whichSync('true') ?? '/bin/true'
+  const trueBin = trusted?.truePath ?? whichSync('true') ?? '/bin/true'
   const result = spawnSync(
     bwrap,
     [
@@ -410,18 +430,29 @@ export function canMountPrivateProc(bwrapPath?: string): boolean {
       '--',
       trueBin,
     ],
-    { stdio: ['ignore', 'ignore', 'pipe'], timeout: 5000, encoding: 'utf8' },
+    {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      timeout: 5000,
+      encoding: 'utf8',
+      env: trusted?.env,
+    },
   )
 
   // On spawn failure (e.g. bwrap missing) don't claim a proc-mount problem;
   // the missing-binary check reports that separately.
-  const ok =
-    result.error !== undefined
+  const ok = trusted
+    ? !result.error && result.status === 0
+    : result.error !== undefined
       ? true
       : result.status === 0 ||
         !/Operation not permitted|Can't mount proc/i.test(result.stderr ?? '')
 
-  procMountProbeCache.set(bwrap, ok)
+  if (trusted)
+    trustedProcMountProbeCache.set(bwrap, {
+      identity: trusted.probeIdentity,
+      ok,
+    })
+  else procMountProbeCache.set(bwrap, ok)
   return ok
 }
 
@@ -457,8 +488,11 @@ export function getLinuxDependencyStatus(
  */
 export function checkLinuxDependencies(
   opts?: LinuxDependencyOptions,
+  trusted?: TrustedLinuxLauncher,
 ): SandboxDependencyCheck {
-  const { seccompConfig, bwrapPath, socatPath } = opts ?? {}
+  const { seccompConfig } = opts ?? {}
+  const bwrapPath = trusted?.bwrapPath ?? opts?.bwrapPath
+  const socatPath = trusted?.socatPath ?? opts?.socatPath
   const errors: string[] = []
   const warnings: string[] = []
 
@@ -479,8 +513,10 @@ export function checkLinuxDependencies(
   }
 
   if (
-    !seccompConfig?.argv0 &&
-    getApplySeccompBinaryPath(seccompConfig?.applyPath) === null
+    trusted
+      ? !isExecutable(trusted.seccomp)
+      : !seccompConfig?.argv0 &&
+        getApplySeccompBinaryPath(seccompConfig?.applyPath) === null
   ) {
     warnings.push('seccomp not available - unix socket access not restricted')
   }
@@ -492,7 +528,7 @@ export function checkLinuxDependencies(
   if (
     !opts?.enableWeakerNestedSandbox &&
     errors.length === 0 &&
-    !canMountPrivateProc(bwrapPath)
+    !canMountPrivateProc(bwrapPath, trusted)
   ) {
     errors.push(
       'bubblewrap cannot mount a private /proc, which is expected in ' +
@@ -536,13 +572,20 @@ export async function initializeLinuxNetworkBridge(
   httpProxyPort: number,
   socksProxyPort: number,
   socatPath?: string,
+  trusted?: TrustedLinuxLauncher,
 ): Promise<LinuxNetworkBridgeContext> {
-  const socat = socatPath ?? 'socat'
+  trusted?.assertUnchanged()
+  const socat = trusted?.socatPath ?? socatPath ?? 'socat'
   const socketId = randomBytes(8).toString('hex')
   const httpSocketPath = join(tmpdir(), `claude-http-${socketId}.sock`)
   // Only allocated when ports differ; in the mux case the SOCKS side
   // reuses httpSocketPath.
   const socksSocketPath = join(tmpdir(), `claude-socks-${socketId}.sock`)
+
+  if (trusted) {
+    assertTrustedLinuxBridgeSocket(httpSocketPath)
+    assertTrustedLinuxBridgeSocket(socksSocketPath)
+  }
 
   // Start HTTP bridge
   const httpSocatArgs = [
@@ -554,6 +597,7 @@ export async function initializeLinuxNetworkBridge(
 
   const httpBridgeProcess = spawn(socat, httpSocatArgs, {
     stdio: 'ignore',
+    env: trusted?.env,
   })
 
   // Add error and exit handlers to monitor bridge health. These must be
@@ -600,6 +644,7 @@ export async function initializeLinuxNetworkBridge(
 
     socksBridgeProcess = spawn(socat, socksSocatArgs, {
       stdio: 'ignore',
+      env: trusted?.env,
     })
 
     // Add error and exit handlers to monitor bridge health — registered
@@ -726,10 +771,9 @@ function buildSandboxCommand(
   const shellPath = shell || 'bash'
   // Host filesystem is bind-mounted into the sandbox, so an explicit
   // socatPath resolves to the same binary inside bwrap.
-  const socat = quote([socatPath ?? 'socat'])
   const socatCommands = [
-    `${socat} TCP-LISTEN:3128,fork,reuseaddr,nodelay UNIX-CONNECT:${httpSocketPath} >/dev/null 2>&1 &`,
-    `${socat} TCP-LISTEN:1080,fork,reuseaddr,nodelay UNIX-CONNECT:${socksSocketPath} >/dev/null 2>&1 &`,
+    linuxBridgeListener(socatPath ?? 'socat', 3128, httpSocketPath),
+    linuxBridgeListener(socatPath ?? 'socat', 1080, socksSocketPath),
     // Save and re-exit with the script's status: under zsh a bare `exit` in
     // an EXIT trap takes the kill's status, so failures reported 0.
     "trap 'rc=$?; kill %1 %2 2>/dev/null; exit $rc' EXIT",
@@ -747,6 +791,47 @@ function buildSandboxCommand(
     )
     return `${shellPath} -c ${quote([innerScript])}`
   }
+}
+
+function linuxBridgeListener(
+  socat: string,
+  port: number,
+  socket: string,
+): string {
+  return `${quote([socat, `TCP-LISTEN:${port},fork,reuseaddr,nodelay`, `UNIX-CONNECT:${socket}`])} </dev/null >/dev/null 2>&1 &`
+}
+
+function assertTrustedLinuxBridgeSocket(socket: string) {
+  if (
+    !path.isAbsolute(socket) ||
+    /[,:'"\\\[\](){}\x00-\x1f\x7f]/.test(socket)
+  ) {
+    throw new Error(
+      'Trusted Linux bridge socket path cannot be represented as a socat address',
+    )
+  }
+}
+
+function trustedLinuxBridgeScript(
+  socat: string,
+  httpSocket: string,
+  socksSocket: string,
+  filteredWorkload: string,
+) {
+  assertTrustedLinuxBridgeSocket(httpSocket)
+  assertTrustedLinuxBridgeSocket(socksSocket)
+  return [
+    'exec 3<&-',
+    'trap \'rc=$?; trap - 0; for pid in "$http_pid" "$socks_pid"; do [ -z "$pid" ] || kill "$pid" 2>/dev/null; done; wait; exit "$rc"\' 0',
+    "trap 'exit 143' TERM",
+    "trap 'exit 130' INT",
+    "trap 'exit 129' HUP",
+    linuxBridgeListener(socat, 3128, httpSocket),
+    'http_pid=$!',
+    linuxBridgeListener(socat, 1080, socksSocket),
+    'socks_pid=$!',
+    filteredWorkload,
+  ].join('\n')
 }
 
 /**
@@ -1422,8 +1507,12 @@ export async function wrapCommandWithSandboxLinux(
     seccompConfig,
     bwrapPath,
     socatPath,
+    trustedLauncher,
     observeSocketPath,
   } = params
+  trustedLauncher?.assertUnchanged()
+  if (trustedLauncher?.workloadData)
+    throw new Error('Previous trusted Linux workload data was not consumed')
 
   // Determine if we have restrictions to apply
   // Read: denyOnly pattern - empty array means no restrictions
@@ -1456,17 +1545,42 @@ export async function wrapCommandWithSandboxLinux(
   const countedAfter = forcedCleanups
 
   const bwrapArgs: string[] = ['--new-session', '--die-with-parent']
+  const workloadEnvironment = new Map<string, string>()
+  if (trustedLauncher) {
+    bwrapArgs.push(
+      '--clearenv',
+      '--setenv',
+      'PATH',
+      trustedLauncher.env.PATH,
+      '--setenv',
+      'LC_ALL',
+      'C',
+    )
+    workloadEnvironment.set('PATH', trustedLauncher.env.PATH)
+    for (const [key, value] of Object.entries(
+      trustedLauncher.workloadEnvironment,
+    )) {
+      if (value !== undefined) workloadEnvironment.set(key, value)
+    }
+  }
+  const setWorkloadEnv = (name: string, value: string) => {
+    if (trustedLauncher) workloadEnvironment.set(name, value)
+    else bwrapArgs.push('--setenv', name, value)
+  }
   let applySeccompPrefix: string | undefined
+  let trustedSeccompEnvironment = ''
 
   try {
     // ========== SECCOMP FILTER (Unix Socket Blocking) ==========
     // apply-seccomp wraps the workload and applies the baked-in BPF filter
     // that blocks socket(AF_UNIX, ...). Skipped when allowAllUnixSockets is true.
     if (!allowAllUnixSockets) {
-      applySeccompPrefix = resolveApplySeccompPrefix(
-        seccompConfig?.applyPath,
-        seccompConfig?.argv0,
-      )
+      applySeccompPrefix = trustedLauncher
+        ? `${quote([trustedLauncher.seccomp])} `
+        : resolveApplySeccompPrefix(
+            seccompConfig?.applyPath,
+            seccompConfig?.argv0,
+          )
 
       if (!applySeccompPrefix) {
         logForDebugging(
@@ -1491,14 +1605,20 @@ export async function wrapCommandWithSandboxLinux(
     if (observeSocketPath && applySeccompPrefix) {
       if (fs.existsSync(observeSocketPath)) {
         bwrapArgs.push('--bind', observeSocketPath, observeSocketPath)
-        bwrapArgs.push('--setenv', 'SRT_OBSERVE_SOCK', observeSocketPath)
-        // Tag events with the encoded command so the violation store can
-        // associate them with this invocation (parity with macOS log tag).
-        bwrapArgs.push(
-          '--setenv',
-          'SRT_ENCODED_CMD',
-          encodeSandboxedCommand(command),
-        )
+        // Observation metadata belongs only to apply-seccomp in trusted mode.
+        const encoded = encodeSandboxedCommand(command)
+        if (trustedLauncher) {
+          trustedSeccompEnvironment = `SRT_OBSERVE_SOCK=${quote([observeSocketPath])} SRT_ENCODED_CMD=${quote([encoded])} `
+        } else {
+          bwrapArgs.push(
+            '--setenv',
+            'SRT_OBSERVE_SOCK',
+            observeSocketPath,
+            '--setenv',
+            'SRT_ENCODED_CMD',
+            encoded,
+          )
+        }
       } else {
         logForDebugging(
           '[Sandbox Linux] observe socket missing — supervisor not running; ' +
@@ -1514,12 +1634,13 @@ export async function wrapCommandWithSandboxLinux(
     // caller lists one of them as a denied credential.
     if (hasEnvRestrictions) {
       for (const name of unsetEnvVars ?? []) {
-        bwrapArgs.push('--unsetenv', name)
+        if (trustedLauncher) workloadEnvironment.delete(name)
+        else bwrapArgs.push('--unsetenv', name)
       }
       // Masked credentials override the inherited real value with a
       // sentinel; bwrap --setenv replaces any inherited value of NAME.
       for (const [name, value] of Object.entries(setEnvVars ?? {})) {
-        bwrapArgs.push('--setenv', name, value)
+        setWorkloadEnv(name, value)
       }
     }
 
@@ -1566,27 +1687,21 @@ export async function wrapCommandWithSandboxLinux(
           proxyAuthToken,
           writeConfig === undefined,
         )
-        bwrapArgs.push(
-          ...proxyEnv.flatMap((env: string) => {
-            const firstEq = env.indexOf('=')
-            const key = env.slice(0, firstEq)
-            const value = env.slice(firstEq + 1)
-            return ['--setenv', key, value]
-          }),
-        )
+        for (const entry of proxyEnv) {
+          const eq = entry.indexOf('=')
+          setWorkloadEnv(entry.slice(0, eq), entry.slice(eq + 1))
+        }
 
         // Add host proxy port environment variables for debugging/transparency
         // These show which host ports the Unix socket bridges connect to
         if (httpProxyPort !== undefined) {
-          bwrapArgs.push(
-            '--setenv',
+          setWorkloadEnv(
             'CLAUDE_CODE_HOST_HTTP_PROXY_PORT',
             String(httpProxyPort),
           )
         }
         if (socksProxyPort !== undefined) {
-          bwrapArgs.push(
-            '--setenv',
+          setWorkloadEnv(
             'CLAUDE_CODE_HOST_SOCKS_PROXY_PORT',
             String(socksProxyPort),
           )
@@ -1647,16 +1762,70 @@ export async function wrapCommandWithSandboxLinux(
     // Use the user's shell (zsh, bash, etc.) to ensure aliases/snapshots work
     // Resolve the full path to the shell binary since bwrap doesn't use $PATH
     const shellName = binShell || 'bash'
-    const shell = whichSync(shellName)
+    const shell = trustedLauncher
+      ? path.isAbsolute(shellName)
+        ? shellName
+        : undefined
+      : whichSync(shellName)
     if (!shell) {
       throw new Error(`Shell '${shellName}' not found in PATH`)
     }
-    bwrapArgs.push('--', shell, '-c')
-
-    // With network restrictions, route the command through buildSandboxCommand
-    // so socat starts before seccomp is applied. Otherwise invoke apply-seccomp
-    // directly if we have a binary.
-    if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
+    let workloadData: Buffer | undefined
+    if (trustedLauncher) {
+      if (needsNetworkRestriction && !applySeccompPrefix) {
+        throw new Error(
+          'Trusted Linux network launch requires the Unix-socket filter',
+        )
+      }
+      // Mount after the sandbox's private /dev; no host path carries this data.
+      const dataPath = `/dev/.srt-env-${randomBytes(16).toString('hex')}`
+      bwrapArgs.push(
+        '--perms',
+        '0400',
+        '--ro-bind-data',
+        String(linuxWorkloadDataFd),
+        dataPath,
+      )
+      const restore = [
+        trustedLauncher.shell,
+        '-c',
+        restoreLinuxWorkloadEnvironment,
+        'srt-env',
+        dataPath,
+        shell,
+        '-c',
+        command,
+      ]
+      if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
+        const filtered = `${trustedSeccompEnvironment}${applySeccompPrefix}${quote(restore)}`
+        bwrapArgs.push(
+          '--',
+          trustedLauncher.shell,
+          '-c',
+          trustedLinuxBridgeScript(
+            trustedLauncher.socatPath,
+            httpSocketPath,
+            socksSocketPath,
+            filtered,
+          ),
+        )
+      } else if (applySeccompPrefix) {
+        bwrapArgs.push(
+          '--',
+          trustedLauncher.shell,
+          '-c',
+          `${trustedSeccompEnvironment}exec ${applySeccompPrefix}${quote(restore)}`,
+        )
+      } else {
+        bwrapArgs.push('--', ...restore)
+      }
+      if (applySeccompPrefix) {
+        workloadEnvironment.delete('SRT_OBSERVE_SOCK')
+        workloadEnvironment.delete('SRT_ENCODED_CMD')
+      }
+      workloadData = serializeLinuxWorkloadEnvironment(workloadEnvironment)
+    } else if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
+      bwrapArgs.push('--', shell, '-c')
       const sandboxCommand = buildSandboxCommand(
         httpSocketPath,
         socksSocketPath,
@@ -1668,12 +1837,15 @@ export async function wrapCommandWithSandboxLinux(
       bwrapArgs.push(sandboxCommand)
     } else if (applySeccompPrefix) {
       const applySeccompCmd = applySeccompPrefix + quote([shell, '-c', command])
-      bwrapArgs.push(applySeccompCmd)
+      bwrapArgs.push('--', shell, '-c', applySeccompCmd)
     } else {
-      bwrapArgs.push(command)
+      bwrapArgs.push('--', shell, '-c', command)
     }
 
-    const wrappedCommand = quote([bwrapPath ?? 'bwrap', ...bwrapArgs])
+    const wrappedCommand = quote([
+      trustedLauncher?.bwrapPath ?? bwrapPath ?? 'bwrap',
+      ...bwrapArgs,
+    ])
 
     const restrictions = []
     if (needsNetworkRestriction) restrictions.push('network')
@@ -1689,6 +1861,7 @@ export async function wrapCommandWithSandboxLinux(
     // INVARIANT: a wrap that hands out a command is in the count when it does,
     // whatever a forced cleanup did meanwhile: its caller gives one back.
     if (forcedCleanups !== countedAfter) activeSandboxCount++
+    if (trustedLauncher) trustedLauncher.workloadData = workloadData
     return wrappedCommand
   } catch (error) {
     // Undo the activeSandboxCount increment — the caller won't call
