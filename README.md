@@ -832,10 +832,11 @@ On a Linux x64/arm64 host with working unprivileged user/PID namespaces, install
 `bubblewrap`, `socat`, `python3`, `gcc`, and `libseccomp-dev` (Ubuntu package
 names). Run `npm run build:seccomp` to build both helpers and the manifest, then
 `npm run build` to include the manifest in the compiled runtime. On that Linux
-host or on a macOS host with functional Seatbelt and system log access:
+host or on a macOS host with functional Seatbelt and system log access, run
+with Node.js 24 to use the same descriptor transport as the source CI gate:
 
 ```sh
-SRT_VERIFY_FILESYSTEM_DIAGNOSTICS=1 npx --yes bun test test/sandbox/filesystem-diagnostics-live.test.ts
+SRT_VERIFY_FILESYSTEM_DIAGNOSTICS=1 node --test test/sandbox/filesystem-diagnostics-live.test.ts
 ```
 
 ### Advanced: Bring Your Own Proxy

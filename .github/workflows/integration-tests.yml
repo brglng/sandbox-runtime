@@ -181,21 +181,31 @@ jobs:
           SRT_DEBUG: '1'
         run: bun test test/sandbox/macos-regular-file-read-grants.test.ts
 
+      - name: Run Node.js fallback tests
+        if: matrix.os != 'windows'
+        run: node test/utils/which-node-test.mjs
+
+      - name: Set up Node.js for the Linux diagnostics gate
+        # Use Node's real child_process FD transport, not Bun's shim.
+        if: >-
+          ${{ !cancelled() && steps.build-project.outcome == 'success' &&
+              matrix.os == 'linux' }}
+        id: setup-diagnostics-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
       - name: Require live Linux filesystem diagnostics
         # Report this gate even if the full suite fails.
         if: >-
-          ${{ !cancelled() && steps.build-project.outcome == 'success' &&
+          ${{ !cancelled() && steps.setup-diagnostics-node.outcome == 'success' &&
               matrix.os == 'linux' }}
         env:
           SRT_VERIFY_FILESYSTEM_DIAGNOSTICS: '1'
           SRT_VERIFY_LINUX_OBSERVER_READINESS_FAILURE: '1'
         run: |
           bun vendor/seccomp/build.ts --observer-readiness-test
-          bun test test/sandbox/filesystem-diagnostics-live.test.ts
-
-      - name: Run Node.js fallback tests
-        if: matrix.os != 'windows'
-        run: node test/utils/which-node-test.mjs
+          node --test test/sandbox/filesystem-diagnostics-live.test.ts
 
       - name: Upload test results
         if: always()

@@ -1,4 +1,6 @@
-import { expect, test } from 'bun:test'
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { isDeepStrictEqual } from 'node:util'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
 import type { Writable } from 'node:stream'
@@ -22,6 +24,19 @@ const runtime: typeof Runtime | undefined = enabled
       process.env.SRT_FILESYSTEM_DIAGNOSTICS_PACKAGE ?? '../../dist/index.js'
     )
   : undefined
+
+function assertDiagnosticPath(
+  entries: readonly Runtime.FilesystemDiagnostic[] | undefined,
+  path: string,
+  quality: Runtime.FilesystemDiagnostic['quality'],
+  phase = 'live filesystem diagnostics',
+) {
+  const expected = { path, access: 'write', quality }
+  assert.ok(
+    entries?.some(entry => isDeepStrictEqual(entry, expected)),
+    `${phase}: expected ${JSON.stringify(expected)} in ${JSON.stringify(entries)}`,
+  )
+}
 
 async function within<T>(
   work: Promise<T>,
@@ -312,13 +327,15 @@ raise SystemExit(31)
 `
 
 for (const network of [false, true]) {
-  test.skipIf(!enabled || process.platform !== 'linux')(
+  void test(
     `live Linux trusted diagnostics (network=${network}) preserve policy and isolate identical commands`,
+    { skip: !enabled || process.platform !== 'linux', timeout: 20_000 },
     async () => {
-      expect(
+      assert.match(
         readFileSync('/proc/self/status', 'utf8'),
+        /^Seccomp:\s+0$/m,
         'the native positive gate requires inherited seccomp mode 0; use a capable host without modifying its filters',
-      ).toMatch(/^Seccomp:\s+0$/m)
+      )
       const launch = runtime!.createTrustedLinuxSandboxManager()
       const { manager } = launch
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'srt-diag-linux-')))
@@ -375,14 +392,14 @@ else: raise SystemExit(48)' || exit 48; `
           dirs[0]!,
           launch,
         )
-        expect(baselineResult.code, 'ordinary trusted Linux launch').toBe(31)
+        assert.equal(baselineResult.code, 31, 'ordinary trusted Linux launch')
 
         const running: Array<ReturnType<typeof run>> = []
         for (const dir of dirs) {
           const wrapped = await wrap(command)
           wrappedCount++
-          expect(wrapped.linuxReport?.fd).toBe(4)
-          expect(wrapped.linuxReport?.helperFd).toBe(5)
+          assert.equal(wrapped.linuxReport?.fd, 4)
+          assert.equal(wrapped.linuxReport?.helperFd, 5)
           running.push(run(wrapped, dir, launch, { traceReport: true }))
         }
         const results = (await Promise.allSettled(running)).map(result => {
@@ -391,16 +408,20 @@ else: raise SystemExit(48)' || exit 48; `
         })
         for (const [index, result] of results.entries()) {
           const path = join(dirs[index]!, 'target')
-          expect(existsSync(path)).toBe(false)
+          assert.equal(existsSync(path), false)
           const phase = `production Linux diagnostics (network=${network}, cwd=${dirs[index]}): wire=${JSON.stringify(result.reportTrace)}`
-          expect(result.code, phase).toBe(31)
-          expect(result.entries, phase).toContainEqual({
+          assert.equal(result.code, 31, phase)
+          assertDiagnosticPath(
+            result.entries,
             path,
-            access: 'write',
-            quality: 'possible-blocked-write',
-          })
-          expect(result.entries!.map(entry => entry.path)).not.toContain(
-            join(dirs[1 - index]!, 'target'),
+            'possible-blocked-write',
+            phase,
+          )
+          assert.ok(
+            !result.entries!.some(
+              entry => entry.path === join(dirs[1 - index]!, 'target'),
+            ),
+            `cross-invocation report: ${phase}`,
           )
         }
         const disconnected = await wrap(`/bin/sleep 0.5; ${command}`)
@@ -408,24 +429,24 @@ else: raise SystemExit(48)' || exit 48; `
         const afterDisconnect = await run(disconnected, dirs[0]!, launch, {
           reportMode: 'disconnect',
         })
-        expect(afterDisconnect.reportDropped).toBe(true)
-        expect(afterDisconnect.code).toBe(31)
+        assert.equal(afterDisconnect.reportDropped, true)
+        assert.equal(afterDisconnect.code, 31)
         const missing = await wrap(command)
         wrappedCount++
         const withoutReport = await run(missing, dirs[0]!, launch, {
           reportMode: 'missing',
         })
-        expect(withoutReport.code).toBe(31)
-        expect(withoutReport.entries).toEqual([])
-        expect(missing.diagnostics.availability).toBe('unavailable')
+        assert.equal(withoutReport.code, 31)
+        assert.deepEqual(withoutReport.entries, [])
+        assert.equal(missing.diagnostics.availability, 'unavailable')
         const inherited = await wrap(command)
         wrappedCount++
         const underSeccomp = await run(inherited, dirs[0]!, launch, {
           inheritedSeccomp: true,
         })
-        expect(underSeccomp.code).toBe(31)
-        expect(underSeccomp.entries).toEqual([])
-        expect(inherited.diagnostics.availability).toBe('unavailable')
+        assert.equal(underSeccomp.code, 31)
+        assert.deepEqual(underSeccomp.entries, [])
+        assert.equal(inherited.diagnostics.availability, 'unavailable')
 
         if (process.env.SRT_VERIFY_LINUX_OBSERVER_READINESS_FAILURE === '1') {
           for (const fault of ['reject', 'deadline'] as const) {
@@ -437,19 +458,24 @@ else: raise SystemExit(48)' || exit 48; `
             const fallback = await run(failedProbe, dirs[0]!, launch, {
               observerFault: fault,
             })
-            expect(fallback.stderr).toContain(
+            assert.match(
+              fallback.stderr,
               fault === 'reject'
-                ? 'test: rejected observer probe reply'
-                : 'test: observer probe reply interrupted',
+                ? /test: rejected observer probe reply/
+                : /test: observer probe reply interrupted/,
             )
-            expect(
+            assert.equal(
               fallback.code,
+              31,
               `confined fallback before watchdog (${fault})`,
-            ).toBe(31)
-            expect(fallback.elapsedMs).toBeLessThan(8_000)
-            expect(fallback.entries).toEqual([])
-            expect(failedProbe.diagnostics.availability).toBe('unavailable')
-            expect(readFileSync(marker, 'utf8')).toBe('once\n')
+            )
+            assert.ok(
+              fallback.elapsedMs < 8_000,
+              'fixture completed before watchdog',
+            )
+            assert.deepEqual(fallback.entries, [])
+            assert.equal(failedProbe.diagnostics.availability, 'unavailable')
+            assert.equal(readFileSync(marker, 'utf8'), 'once\n')
           }
 
           // stdout is inherited by the candidate, so this marker proves the
@@ -461,14 +487,18 @@ else: raise SystemExit(48)' || exit 48; `
           const teardown = await run(failedResponder, dirs[0]!, launch, {
             observerFault: 'committed',
           })
-          expect(teardown.stderr).toContain(
-            'test: rejected committed observer reply',
+          assert.match(
+            teardown.stderr,
+            /test: rejected committed observer reply/,
           )
-          expect(teardown.code, 'fatal teardown before watchdog').toBe(125)
-          expect(teardown.elapsedMs).toBeLessThan(8_000)
-          expect(teardown.stdout).toBe('entered\n')
+          assert.equal(teardown.code, 125, 'fatal teardown before watchdog')
+          assert.ok(
+            teardown.elapsedMs < 8_000,
+            'fixture completed before watchdog',
+          )
+          assert.equal(teardown.stdout, 'entered\n')
         }
-        expect(existsSync(join(dirs[0]!, 'target'))).toBe(false)
+        assert.equal(existsSync(join(dirs[0]!, 'target')), false)
       } catch (error) {
         failed = true
         throw error
@@ -477,13 +507,13 @@ else: raise SystemExit(48)' || exit 48; `
         await resetFixture(() => manager.reset(), [root, output], failed)
       }
     },
-    20_000,
   )
 }
 
 for (const network of [false, true]) {
-  test.skipIf(!enabled || process.platform !== 'darwin')(
+  void test(
     `live macOS diagnostics (network=${network}) attribute Seatbelt denials to identical commands`,
+    { skip: !enabled || process.platform !== 'darwin', timeout: 20_000 },
     async () => {
       const manager = runtime!.createSandboxManager()
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'srt-diag-macos-')))
@@ -519,15 +549,14 @@ for (const network of [false, true]) {
         )
         for (const [index, result] of results.entries()) {
           const path = join(dirs[index]!, 'target')
-          expect(existsSync(path)).toBe(false)
-          expect(result.code).toBe(31)
-          expect(result.entries).toContainEqual({
-            path,
-            access: 'write',
-            quality: 'kernel-denial',
-          })
-          expect(result.entries!.map(entry => entry.path)).not.toContain(
-            join(dirs[1 - index]!, 'target'),
+          assert.equal(existsSync(path), false)
+          assert.equal(result.code, 31)
+          assertDiagnosticPath(result.entries, path, 'kernel-denial')
+          assert.ok(
+            !result.entries!.some(
+              entry => entry.path === join(dirs[1 - index]!, 'target'),
+            ),
+            `cross-invocation report for ${path}`,
           )
         }
       } catch (error) {
@@ -537,6 +566,5 @@ for (const network of [false, true]) {
         await resetFixture(() => manager.reset(), [root], failed)
       }
     },
-    20_000,
   )
 }
