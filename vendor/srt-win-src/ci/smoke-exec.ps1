@@ -363,14 +363,14 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm
   $r9Environment = @('--env', 'POWERSHELL_TELEMETRY_OPTOUT=1',
                      '--env', 'POWERSHELL_UPDATECHECK=Off')
 }
-$r9Shell = $r9Environment + @('--', $r9PowerShell, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command')
+$probeShell = $r9Environment + @('--', $r9PowerShell, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command')
 Write-Host "R9 setup: starting non-interactive PowerShell ($r9PowerShell)"
-$r9Startup = RExec ($r9Shell + "Write-Output 'R9-POWERSHELL-READY'")
+$r9Startup = RExec ($probeShell + "Write-Output 'R9-POWERSHELL-READY'")
 if ($r9Startup.exit -ne 0 -or $r9Startup.stdout.Trim() -ne 'R9-POWERSHELL-READY') {
   throw "R9 setup: non-interactive PowerShell did not start. raw: $($r9Startup.raw)"
 }
 Write-Host 'R9 setup: PowerShell command startup verified; running access checks'
-$r = RExec ($r9Shell + $probeR9)
+$r = RExec ($probeShell + $probeR9)
 Write-Host "R9 probe output: $($r.out.Trim())"
 if ($r.out -match 'OPENED:real-user') {
   throw "R9: child got PROCESS_CREATE_PROCESS on a real-user " +
@@ -419,7 +419,7 @@ function Probe([string]`$tag, [uint32]`$mask) {
 Probe 'vm-read'  0x0010
 Probe 'query-li' 0x1000
 "@
-  $r = RExec @('--', $pwsh, '-NoProfile', '-Command', $probeR11)
+  $r = RExec ($probeShell + $probeR11)
   Write-Host "R11 probe output: $($r.out.Trim())"
   if ($r.out -match 'OPENED:vm-read') {
     throw "R11: child got PROCESS_VM_READ on a default-DACL " +
@@ -464,7 +464,7 @@ $probeR12 = @"
 [void]`$u::GetUserObjectInformationW(`$d, 2, `$sb, 512, [ref]`$r)
 "CHILD_DESK=" + `$sb.ToString()
 "@
-$r = RExec @('--', $pwsh, '-NoProfile', '-Command', $probeR12)
+$r = RExec ($probeShell + $probeR12)
 Write-Host "R12 probe output: $($r.out.Trim())"
 if ($r.out -notmatch 'CHILD_DESK=srt-sb-') {
   throw "R12: child not on srt-sb-* desktop — desktop isolation " +
