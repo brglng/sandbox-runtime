@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: ['main', 'release/file-only-grants']
+    branches: ['main', 'release/file-only-grants', 'release/v*']
   pull_request:
     branches: ['**']
 
@@ -24,14 +24,10 @@ jobs:
             runner: ubuntu-24.04-arm
             os: linux
           - arch: x86-64
-            runner: >-
-              ${{ github.ref == 'refs/heads/release/file-only-grants'
-              && 'macos-15-intel' || 'macos-15-large' }}
+            runner: macos-15-intel
             os: macos
           - arch: arm64
-            runner: >-
-              ${{ github.ref == 'refs/heads/release/file-only-grants'
-              && 'macos-15' || 'macos-14' }}
+            runner: macos-15
             os: macos
           # Windows legs build srt-win, run the Rust smoke scripts,
           # then the TS integration suite (test/sandbox/winsrt.test.ts).
@@ -175,7 +171,8 @@ jobs:
         if: >-
           ${{ !cancelled() && steps.build-project.outcome == 'success' &&
               matrix.os == 'macos' &&
-              github.ref == 'refs/heads/release/file-only-grants' }}
+              (github.ref == 'refs/heads/release/file-only-grants' ||
+               startsWith(github.ref, 'refs/heads/release/v')) }}
         env:
           SRT_REQUIRE_MACOS_REGULAR_FILE_READ_GRANTS: '1'
           SRT_DEBUG: '1'
