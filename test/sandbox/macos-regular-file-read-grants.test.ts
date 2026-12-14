@@ -132,24 +132,22 @@ test('unsupported string and argv wrappers reject per-call regular-file grants b
   }
   const manager = createSandboxManager()
   const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!
-  const wraps: Promise<unknown>[] = []
   try {
     for (const platform of ['win32', 'linux', 'freebsd']) {
       Object.defineProperty(process, 'platform', { value: platform })
-      wraps.push(
-        manager.wrapWithSandbox(':', '/bin/sh', { filesystem }),
-        manager.wrapWithFilesystemOnly(':', '/bin/sh', filesystem),
-        manager.wrapWithSandboxDiagnostics(':', '/bin/sh', { filesystem }),
-        manager.wrapWithFilesystemOnlyDiagnostics(':', '/bin/sh', filesystem),
-        manager.wrapWithSandboxArgv(':', '/bin/sh', { filesystem }),
+      await Promise.all(
+        [
+          manager.wrapWithSandbox(':', '/bin/sh', { filesystem }),
+          manager.wrapWithFilesystemOnly(':', '/bin/sh', filesystem),
+          manager.wrapWithSandboxDiagnostics(':', '/bin/sh', { filesystem }),
+          manager.wrapWithFilesystemOnlyDiagnostics(':', '/bin/sh', filesystem),
+          manager.wrapWithSandboxArgv(':', '/bin/sh', { filesystem }),
+        ].map(wrap => rejects(wrap, /requires macOS filesystem enforcement/)),
       )
     }
   } finally {
     Object.defineProperty(process, 'platform', originalPlatform)
   }
-  await Promise.all(
-    wraps.map(wrap => rejects(wrap, /requires macOS filesystem enforcement/)),
-  )
 })
 
 test.if(process.platform === 'darwin')(

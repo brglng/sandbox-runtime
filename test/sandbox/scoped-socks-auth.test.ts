@@ -295,7 +295,7 @@ test.each(['disconnect', 'buffered EOF', 'payload overflow'] as const)(
       client.write(Buffer.from([5, 1, 0]))
       client.write(request('127.0.0.1', address.port))
       const signal = await started.promise
-      expect(signal).toBe(listenerSignal)
+      expect(signal === listenerSignal).toBe(true)
       switch (reason) {
         case 'disconnect':
           client.destroy()

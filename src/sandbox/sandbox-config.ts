@@ -6,59 +6,95 @@
 import type { AuthorizeUnauthenticatedSocksRequest } from './socks-proxy.js'
 import type { FilterRequestCallback } from './request-filter.js'
 
-import { isAbsolute } from 'node:path'
+import { isAbsolute, posix as posixPath, win32 as win32Path } from 'node:path'
+// The 'zod/v3' subpath, not bare 'zod': it exists from zod 3.25 on and is the
+// v3 API under both zod 3.25+ and zod 4. Where a consumer's dependency tree
+// resolves this package's zod to version 4, the bare import would hand these
+// schemas the v4 API they are not written against.
 import { z } from 'zod/v3'
-import { isInjectHostCoveredByAllowedDomains } from './domain-pattern.js'
+import {
+  ALLOWED_DOMAIN_ENTRY_MESSAGE,
+  DOMAIN_PATTERN_MESSAGE,
+  hasValidIpv6Bracketing,
+  isInjectHostCoveredByAllowedDomains,
+  isValidAllowedDomainEntry,
+  isValidDomainPattern,
+  splitDomainPatternPort,
+  stripDomainPatternPort,
+} from './domain-pattern.js'
+import { parseAddressRange } from './address.js'
+import { containsGlobCharsForPlatform } from './sandbox-utils.js'
+import { getPlatform } from '../utils/platform.js'
 
 /**
  * Schema for domain patterns (e.g., "example.com", "*.npmjs.org")
  * Validates that domain patterns are safe and don't include overly broad wildcards
  */
-const domainPatternSchema = z.string().refine(
+const domainPatternSchema = z
+  .string()
+  .refine(isValidDomainPattern, { message: DOMAIN_PATTERN_MESSAGE })
+
+/**
+ * Domain pattern with an optional `:port` suffix (e.g., "example.com:443",
+ * "*.npmjs.org:8443"). Used for allowedDomains / deniedDomains, where the
+ * proxy knows the destination port; an entry without a port matches any port.
+ * The check and its message live in domain-pattern.ts, which says why.
+ */
+const domainPortPatternSchema = z
+  .string()
+  .refine(isValidAllowedDomainEntry, { message: ALLOWED_DOMAIN_ENTRY_MESSAGE })
+
+/**
+ * deniedDomains entry: a domainPortPattern, or a bare "*" / "*:port"
+ * (deny-all, optionally per-port).
+ */
+const deniedDomainPatternSchema = z.string().refine(
   val => {
-    // Reject protocols, paths, ports, etc.
-    if (val.includes('://') || val.includes('/') || val.includes(':')) {
-      return false
-    }
-
-    // Allow localhost
-    if (val === 'localhost') return true
-
-    // Allow wildcard domains like *.example.com
-    if (val.startsWith('*.')) {
-      const domain = val.slice(2)
-      // After the *. there must be a valid domain with at least one more dot
-      // e.g., *.example.com is valid, *.com is not (too broad)
-      if (
-        !domain.includes('.') ||
-        domain.startsWith('.') ||
-        domain.endsWith('.')
-      ) {
-        return false
-      }
-      // Count dots - must have at least 2 parts after the wildcard (e.g., example.com)
-      const parts = domain.split('.')
-      return parts.length >= 2 && parts.every(p => p.length > 0)
-    }
-
-    // Reject any other use of wildcards (e.g., *, *., etc.)
-    if (val.includes('*')) {
-      return false
-    }
-
-    // Regular domains must have at least one dot and only valid characters
-    return val.includes('.') && !val.startsWith('.') && !val.endsWith('.')
+    if (!hasValidIpv6Bracketing(val)) return false
+    const { hostPattern } = splitDomainPatternPort(val)
+    return hostPattern === '*' || isValidDomainPattern(hostPattern)
   },
   {
     message:
-      'Invalid domain pattern. Must be a valid domain (e.g., "example.com") or wildcard (e.g., "*.example.com"). Overly broad patterns like "*.com" or "*" are not allowed for security reasons.',
+      DOMAIN_PATTERN_MESSAGE +
+      ' In deniedDomains a bare "*" (deny-all) is also accepted, and an optional ":port" suffix (1-65535) restricts the entry to that port.',
   },
 )
+
+/** IP literal or CIDR range (`10.0.0.0/8`, `fc00::/7`, `169.254.169.254`). */
+const addressRangeSchema = z
+  .string()
+  .refine(v => parseAddressRange(v) !== undefined, {
+    message:
+      'Invalid IP address or CIDR range. Use an IPv4/IPv6 literal or CIDR, e.g. "10.0.0.0/8", "192.168.1.10", "fc00::/7" (IPv6 unbracketed).',
+  })
 
 /**
  * Schema for filesystem paths
  */
 const filesystemPathSchema = z.string().min(1, 'Path cannot be empty')
+
+/**
+ * An entry of `denyRead`, `allowRead`, `allowWrite` or `denyWrite`: a
+ * spelling, which is a pattern when it reads as one, or a path marked
+ * `literal: true`, which never is. An object without the mark, or with a
+ * key this does not know, is refused rather than read either way.
+ */
+const filesystemPathEntrySchema = z.union(
+  [
+    filesystemPathSchema,
+    z.object({ path: filesystemPathSchema, literal: z.literal(true) }).strict(),
+  ],
+  {
+    errorMap: (issue, ctx) =>
+      issue.code === z.ZodIssueCode.invalid_union
+        ? {
+            message:
+              'Expected a path, or { "path": "<path>", "literal": true }',
+          }
+        : { message: ctx.defaultError },
+  },
+)
 
 /**
  * Schema for an absolute path to an external binary.
@@ -121,7 +157,7 @@ const ParentProxyConfigSchema = z.object({
  * - `mask` — the sandboxed process sees a per-session sentinel value; the
  *   host proxy substitutes sentinel→real on egress to `injectHosts`.
  *   For files this is whole-file masking (Linux only; degrades to `deny`
- *   on macOS — see {@link CredentialFileConfigSchema}).
+ *   on macOS and Windows — see {@link CredentialFileConfigSchema}).
  */
 const credentialModeSchema = z.enum(['deny', 'mask'])
 
@@ -236,12 +272,12 @@ const extractPatternSchema = z.string().superRefine((val, ctx) => {
  *
  * On macOS, SBPL cannot redirect reads, so `mode: "mask"` (with or without
  * `extract`/`decode`) currently degrades to `mode: "deny"` (the file is
- * unreadable inside the sandbox).
+ * unreadable inside the sandbox). Nor can an ACL, so on Windows it does too.
  */
 export const CredentialFileConfigSchema = z.object({
   path: filesystemPathSchema.describe(
     'Path to a credential file or directory. Supports the same path forms as ' +
-      'filesystem.denyRead (absolute paths and ~ expansion).',
+      'a string in filesystem.denyRead (absolute paths and ~ expansion).',
   ),
   mode: credentialModeSchema.describe('Access mode for this path'),
   extract: extractPatternSchema
@@ -498,14 +534,102 @@ export const CredentialEnvVarConfigSchema = z.object({
 })
 
 /**
+ * Explicit grouping of masked env vars into an AWS credential pair for
+ * SigV4 re-signing.
+ *
+ * A SigV4 signature is an HMAC derived from the secret access key, so a
+ * client signing with a masked (fake) secret produces a signature no
+ * substitution can repair — the proxy must re-sign with the real secret.
+ * Re-signing needs the access key id, secret, and optional session token
+ * *linked* as one credential: this entry names the `credentials.envVars`
+ * entries (all `mode: "mask"`, whole-value — no `extract`/`decode`) that
+ * hold each part.
+ *
+ * The conventional trio AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY /
+ * AWS_SESSION_TOKEN is paired automatically when those vars are masked
+ * whole-value and no explicit awsPairs entry references them — this
+ * config exists for non-standard variable names.
+ *
+ * Re-signing triggers only on requests whose signature scope references
+ * the pair's fake access key id (exact match); everything else — including
+ * requests signed with real, unmasked AWS credentials — is untouched. The
+ * substitution gate is the access-key-id entry's `injectHosts` (defaulting
+ * to network.allowedDomains); the secret/session-token entries' own
+ * injectHosts are not consulted for re-signing.
+ */
+export const AwsPairConfigSchema = z
+  .object({
+    accessKeyIdVar: envVarNameSchema.describe(
+      'Name of the masked env var holding the AWS access key id.',
+    ),
+    secretAccessKeyVar: envVarNameSchema.describe(
+      'Name of the masked env var holding the AWS secret access key.',
+    ),
+    sessionTokenVar: envVarNameSchema
+      .optional()
+      .describe(
+        'Optional name of the masked env var holding the AWS session ' +
+          'token (temporary credentials). When set, the proxy sends the ' +
+          'real token as x-amz-security-token on re-signed requests and ' +
+          'adds it to the signed header set if the client did not.',
+      ),
+  })
+  .strict()
+
+const sigv4PolicySchema = z.enum(['deny', 'passthrough'])
+
+/**
+ * Per-shape policy for AWS SigV4 request forms the proxy cannot re-sign.
+ * Applies only to requests whose signature references a masked pair's
+ * fake access key id; requests signed with unmasked credentials are never
+ * affected.
+ *
+ * - `"deny"` (default): fail closed with a 403 naming the case, so the
+ *   sandboxed client sees a policy block instead of a confusing upstream
+ *   signature error.
+ * - `"passthrough"`: forward the request without re-signing. Ordinary
+ *   header substitution still applies, but the signature was computed
+ *   from the masked placeholder secret, so the upstream will reject it —
+ *   set this only when that failure mode is preferable to a proxy denial.
+ *
+ * Re-signable header-SigV4 requests that sign a literal body hash are
+ * buffered (up to 64 MiB — MAX_SIGV4_RESIGN_BODY_BYTES in
+ * tls-terminate-proxy.ts) so the hash can be recomputed over the bytes
+ * actually forwarded; larger bodies are denied with a 403. Payloads
+ * signed as UNSIGNED-PAYLOAD stream through without buffering.
+ */
+export const Sigv4ConfigSchema = z
+  .object({
+    streaming: sigv4PolicySchema
+      .optional()
+      .describe(
+        'Policy for aws-chunked streaming uploads (x-amz-content-sha256: ' +
+          'STREAMING-*): per-chunk signatures chain off the seed ' +
+          'signature, so re-signing would require rewriting the body. ' +
+          'Default "deny".',
+      ),
+    presigned: sigv4PolicySchema
+      .optional()
+      .describe(
+        'Policy for presigned URLs (X-Amz-Algorithm/X-Amz-Signature in ' +
+          'the query, no Authorization header): the signature lives in ' +
+          'the URL itself. Default "deny".',
+      ),
+    sigv4a: sigv4PolicySchema
+      .optional()
+      .describe(
+        'Policy for SigV4A (AWS4-ECDSA-P256-SHA256) asymmetric ' +
+          'signatures: there is no shared-key HMAC to recompute. ' +
+          'Default "deny".',
+      ),
+  })
+  .strict()
+
+/**
  * Credentials configuration schema for validation.
  *
  * Declares credential sources (files and environment variables) with a
- * per-source mode:
- * - `deny` blocks the source inside the sandbox (file reads are denied via the
- *   filesystem read-deny mechanism, env vars are unset in the child).
- *
- * Additional modes (e.g. `mask`) will be added in future releases.
+ * per-source mode; see {@link credentialModeSchema} for what each mode does.
  *
  * Only the sources declared here are affected; the section applies no
  * implicit restrictions beyond them.
@@ -529,6 +653,20 @@ export const CredentialsConfigSchema = z
           'is unverified and the credential travels in cleartext. Set only ' +
           'for trusted-network test fixtures.',
       ),
+    awsPairs: z
+      .array(AwsPairConfigSchema)
+      .optional()
+      .describe(
+        'Explicit groupings of masked env vars into AWS credential pairs ' +
+          'for SigV4 re-signing, for non-standard variable names. The ' +
+          'conventional AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / ' +
+          'AWS_SESSION_TOKEN trio is paired automatically when masked.',
+      ),
+    sigv4: Sigv4ConfigSchema.optional().describe(
+      'Policies for AWS SigV4 request shapes the proxy cannot re-sign ' +
+        '(streaming, presigned, sigv4a) when they reference a masked ' +
+        'credential pair: "deny" (default) or "passthrough".',
+    ),
   })
   // Reject unknown keys so a stale `credentials.injectHosts` (the removed
   // block-level default) fails loudly instead of being silently stripped.
@@ -539,18 +677,40 @@ export const CredentialsConfigSchema = z
  */
 export const NetworkConfigSchema = z.object({
   allowedDomains: z
-    .array(domainPatternSchema)
-    .describe('List of allowed domains (e.g., ["github.com", "*.npmjs.org"])'),
-  deniedDomains: z
-    .array(z.union([z.literal('*'), domainPatternSchema]))
+    .array(domainPortPatternSchema)
     .describe(
-      'List of denied domains. Unlike allowedDomains, a bare "*" is accepted here (deny-all).',
+      'List of allowed domains (e.g., ["github.com", "*.npmjs.org", "api.example.com:443"]). ' +
+        'An optional ":port" suffix restricts the entry to that destination port.',
+    ),
+  deniedDomains: z
+    .array(deniedDomainPatternSchema)
+    .describe(
+      'List of denied domains. Unlike allowedDomains, a bare "*" is accepted here (deny-all). ' +
+        'An optional ":port" suffix (e.g., "*:22") restricts the entry to that destination port.',
+    ),
+  deniedDomainReasons: z
+    .record(z.string(), z.string().min(1))
+    .optional()
+    .describe(
+      'Optional model-facing reason keyed by the exact deniedDomains entry it explains (e.g., {"github.com:22": "SSH pushes to GitHub are blocked; use an https remote"}). ' +
+        'Reported in the <sandbox_violations> line when that entry denies a connection, and to the sandboxed client as the status phrase of the 403 that answers its CONNECT; entries without one use a generic reason. ' +
+        'Keys are matched by exact entry string, so a key with no matching deniedDomains entry never fires.',
     ),
   strictAllowlist: z
     .boolean()
     .optional()
     .describe(
-      'If true, hosts not in allowedDomains are denied without consulting the ask callback. Set this when allowedDomains is policy enforcement, not a prompt-suppression hint.',
+      'If true, hosts not in allowedDomains are denied without consulting the ask callback, and a per-command allow list (registerCommandNetworkLists) is ignored. Set this when allowedDomains is policy enforcement, not a prompt-suppression hint.',
+    ),
+  deniedResolvedAddresses: z
+    .array(addressRangeSchema)
+    .optional()
+    .describe(
+      'IP addresses / CIDR ranges (IPv4 or IPv6, unbracketed) that an allowed HOSTNAME must not resolve to, ' +
+        'in addition to the built-in set (see README "Resolved-address check") and any IP literal listed in ' +
+        'deniedDomains. A permitted name that resolves only into these is refused instead of dialed. A name may ' +
+        'resolve to a denied address only if that IP literal (and port) is itself in allowedDomains. Not evaluated ' +
+        'for connections routed through parentProxy (including one taken from HTTP_PROXY/HTTPS_PROXY) or mitmProxy (that hop resolves the name).',
     ),
   allowUnixSockets: z
     .array(z.string())
@@ -571,7 +731,20 @@ export const NetworkConfigSchema = z.object({
   allowLocalBinding: z
     .boolean()
     .optional()
-    .describe('Whether to allow binding to local ports (default: false)'),
+    .describe(
+      'Whether sandboxed commands may use local ports directly (default: ' +
+        'false). macOS: allows binding and accepting on any local port ' +
+        'and connecting to localhost on any port. Windows: allows ' +
+        'connecting to loopback addresses (127.0.0.0/8, ::1) on any TCP ' +
+        'or UDP port; it is part ' +
+        'of the machine-wide filter set, so it MUST match how `srt-win ' +
+        'install` was run (`--allow-loopback` or not) and a session that ' +
+        'differs from the install is refused. Linux: ignored — the ' +
+        'sandbox has its own network namespace, whose loopback is ' +
+        'always usable and is not the host one. Every service listening ' +
+        'on localhost becomes reachable, including any local proxy or ' +
+        'forwarder that would carry traffic off the machine.',
+    ),
   allowMachLookup: z
     .array(
       z.string().refine(
@@ -632,11 +805,67 @@ export const NetworkConfigSchema = z.object({
     .optional()
     .describe(
       'Per-request filter callback. Receives the parsed HTTP request ' +
-        '(web-standard Request) and returns {action, reason?}. Denied ' +
-        'requests get a 403 with the reason. If the callback throws, the ' +
+        '(web-standard Request) and request details, and returns {action, ' +
+        'reason?, status?} or, for an allow, header edits (removeHeaders, ' +
+        'setHeaders) and an onResponse observer. Denied requests get the ' +
+        'status (403 by default) with the reason. If the callback throws, the ' +
         'request is denied. Applies to plain HTTP through the proxy and, ' +
         'when tlsTerminate is configured, to terminated HTTPS. SRT does not ' +
-        'provide a policy language; library consumers own matching.',
+        'provide a policy language; library consumers own matching. This and ' +
+        'the five options after it are read when the proxy starts; ' +
+        'updateConfig does not change them.',
+    ),
+  allowPlaintextHeaderSet: z
+    .boolean()
+    .optional()
+    .describe(
+      'Let a filterRequest allow set headers on plain-HTTP requests. Off by ' +
+        'default: a header set there travels in cleartext, so while it is off ' +
+        'an allow that carries setHeaders is refused with 403 for every ' +
+        'request the proxy receives in cleartext, an absolute https:// URI ' +
+        'included. An allow without setHeaders is unaffected and removals ' +
+        'always apply.',
+    ),
+  stripResponseHeaders: z
+    .array(z.string().min(1))
+    .optional()
+    .describe(
+      'Response headers never passed back to the sandboxed client, matched ' +
+        'case-insensitively with "-", "_" and "." folded (e.g. ["set-cookie"]).',
+    ),
+  refuseOpaqueTunnels: z
+    .boolean()
+    .optional()
+    .describe(
+      'Refuse every tunnel filterRequest cannot see into: an HTTP CONNECT ' +
+        'that would not be TLS-terminated or carries no TLS, and every SOCKS ' +
+        'CONNECT (refused at the handshake). Requires tlsTerminate to serve ' +
+        'HTTPS at all, and stops CONNECT-carried SSH such as GIT_SSH_COMMAND ' +
+        'through the proxy. Refusals are recorded as violations.',
+    ),
+  requireHostMatch: z
+    .boolean()
+    .optional()
+    .describe(
+      'Answer 421 to a request whose Host header, TLS server name or ' +
+        'absolute-form authority does not name the host and port it is sent ' +
+        'to, before filterRequest is asked. Refusals are recorded as ' +
+        'violations.',
+    ),
+  ambiguousRequestTarget: z
+    .enum(['refuse', 'asSpelled', 'normalize'])
+    .optional()
+    .describe(
+      'While filterRequest is set: what becomes of a request whose target ' +
+        'names another path once normalized than as the client spelled it ' +
+        '(a dot segment, "%2e" included, leading slashes or "\\"), so that ' +
+        'the upstream may act on another resource than the callback judged. ' +
+        '"refuse" (default): 400 before filterRequest is asked, recorded as ' +
+        'a violation. "asSpelled": forwarded as spelled; the callback has to ' +
+        'hold for every reading of it, and gets requestTarget, ' +
+        'normalizedRequestTarget and requestTargetIsAmbiguous. "normalize": ' +
+        'forwarded normalized, which breaks a signature over the path and ' +
+        'names another resource to an upstream that takes the path literally.',
     ),
   tlsTerminate: z
     .object({
@@ -647,8 +876,11 @@ export const NetworkConfigSchema = z.object({
         .describe(
           'Path to a PEM-encoded CA certificate. The sandboxed child is ' +
             'configured to trust this CA, and the TLS-terminating proxy uses ' +
-            'it to sign per-host certificates. If omitted, SRT generates an ' +
-            'ephemeral CA into a temp directory for the lifetime of the ' +
+            'it to sign per-host certificates. If omitted, on Windows SRT ' +
+            'generates-if-absent a persistent CA under ' +
+            '%ProgramData%\\sandbox-runtime\\ca\\ and trusts it in the ' +
+            "sandbox user's Root store; on other platforms SRT generates " +
+            'an ephemeral CA into a temp directory for the lifetime of the ' +
             'session.',
         ),
       caKeyPath: z
@@ -686,6 +918,39 @@ export const NetworkConfigSchema = z.object({
             'or contain no PEM CERTIFICATE block are skipped (with a debug ' +
             'log), so paths that exist on only some hosts are safe to list.',
         ),
+      maxTunnels: z
+        .number()
+        .int()
+        .min(1)
+        .max(65536)
+        .optional()
+        .describe(
+          'At most this many CONNECT tunnels are TLS-terminated at once ' +
+            '(default 256); past it a CONNECT is answered 503 with ' +
+            '"X-Proxy-Error: too-many-tunnels", and the refusal is recorded ' +
+            'as a violation, once per command until half the slots are free ' +
+            'again. A tunnel holds its slot from its CONNECT until it ' +
+            'closes, so idle keep-alive tunnels count until they are closed ' +
+            '(6 s after a response); ' +
+            'one that turns out not to carry TLS frees it. The slot is taken ' +
+            'before the first bytes are seen, so at the cap a non-TLS CONNECT ' +
+            '(SSH, say) to a host that would be terminated is refused too. ' +
+            'Hosts in excludeDomains do not count. Read at each CONNECT, so ' +
+            'updateConfig changes it for the tunnels that follow.',
+        ),
+      handshakeTimeoutMs: z
+        .number()
+        .int()
+        .min(100)
+        .max(600_000)
+        .optional()
+        .describe(
+          'A tunnel to be TLS-terminated must finish its TLS handshake ' +
+            'within this many milliseconds of its CONNECT (default 10000), ' +
+            'or it is closed and its slot freed. A tunnel past its handshake ' +
+            'is never timed out by it. Read at each CONNECT, so ' +
+            'updateConfig changes it for the tunnels that follow.',
+        ),
     })
     .refine(o => !o.caCertPath === !o.caKeyPath, {
       message: 'caCertPath and caKeyPath must be provided together',
@@ -694,7 +959,9 @@ export const NetworkConfigSchema = z.object({
     .describe(
       '[EXPERIMENTAL] Enable in-process TLS termination so HTTPS ' +
         'request/response bodies are visible to SRT. Provide a CA cert+key, ' +
-        'or omit both to have SRT generate an ephemeral one.',
+        'or omit both to have SRT generate an ephemeral one. Needs Node, or ' +
+        'Bun 1.4 or later: SandboxManager.initialize throws on an older ' +
+        'runtime.',
     ),
   parentProxy: ParentProxyConfigSchema.optional().describe(
     "Upstream HTTP proxy for outbound connections. When set, SRT's proxy " +
@@ -728,19 +995,21 @@ export const FilesystemConfigSchema = z.object({
         'No implicit write paths are added. allowReadFiles is for legacy exceptions. ' +
         'regularFileReadGrants explicitly protects each approved path as read-only and regular-file-only.',
     ),
-  denyRead: z.array(filesystemPathSchema).describe('Paths denied for reading'),
+  denyRead: z
+    .array(filesystemPathEntrySchema)
+    .describe('Paths denied for reading'),
   allowRead: z
-    .array(filesystemPathSchema)
+    .array(filesystemPathEntrySchema)
     .optional()
     .describe(
       'Paths to re-allow reading within denied regions (takes precedence over denyRead). ' +
         'Use with denyRead to deny a broad region then allow back specific subdirectories.',
     ),
   allowWrite: z
-    .array(filesystemPathSchema)
+    .array(filesystemPathEntrySchema)
     .describe('Paths allowed for writing'),
   denyWrite: z
-    .array(filesystemPathSchema)
+    .array(filesystemPathEntrySchema)
     .describe('Paths denied for writing (takes precedence over allowWrite)'),
 })
 
@@ -753,6 +1022,23 @@ export const IgnoreViolationsConfigSchema = z
   .describe(
     'Map of command patterns to filesystem paths to ignore violations for. Use "*" to match all commands',
   )
+
+/**
+ * Git configuration schema (cross-platform). Injected via
+ * `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
+ * env vars — see `buildGitConfigEnv` in `sandbox-utils.ts`.
+ */
+export const GitConfigSchema = z.object({
+  safeDirectories: z
+    .array(z.string())
+    .default([])
+    .describe(
+      'Directories git should treat as safe (`safe.directory`) even though ' +
+        "they're owned by a different user inside the sandbox. Use for the " +
+        'repo top-level when launching from a subdirectory. Does NOT grant ' +
+        'write.',
+    ),
+})
 
 /**
  * Configuration for locating/invoking the `srt-win` helper (Windows
@@ -770,12 +1056,13 @@ export const SrtWinConfigSchema = z.object({
   path: z
     .string()
     .min(1)
-    .optional()
     .describe(
-      'Path to the srt-win binary. When unset, getSrtWinPath() resolves ' +
-        'the packaged vendor/srt-win/<arch>/srt-win.exe. When set, the ' +
-        'binary is spawned with the `--srt-win` argv[1] sentinel so a ' +
-        "multicall dispatcher can route to srt-win's CLI.",
+      'Path to the srt-win binary. Pass the exported ' +
+        'VENDORED_SRT_WIN_EXE constant to use the packaged ' +
+        'vendor/srt-win/<arch>/srt-win.exe (see its WARNING: in a dev ' +
+        'checkout that file may sit inside your sandbox write grant). ' +
+        'The binary is spawned with the `--srt-win` argv[1] sentinel so ' +
+        "a multicall dispatcher can route to srt-win's CLI.",
     ),
 })
 
@@ -790,6 +1077,20 @@ export const SrtWinConfigSchema = z.object({
  * `.extend()`/`.shape` it.
  */
 export const WindowsConfigSchema = z.object({
+  // Optional, not `.default()`: a default would make the inferred type
+  // required, which would break existing callers.
+  backend: z
+    .enum(['mxc', 'srt-win'])
+    .optional()
+    .describe(
+      'The Windows enforcement backend. Defaults to srt-win. initialize() ' +
+        'refuses a configuration the named backend cannot enforce; there ' +
+        'is no fallback between backends. Under mxc, commands start with ' +
+        'SandboxManager.spawnSandboxed() rather than wrapWithSandboxArgv(), ' +
+        'and sandboxed programs can open windows on the desktop (UI is on ' +
+        'so that ordinary tools start; clipboard and input injection stay ' +
+        'blocked).',
+    ),
   sandboxUser: z
     .string()
     .min(1)
@@ -830,9 +1131,9 @@ export const WindowsConfigSchema = z.object({
         'permit only covers ports in that range.',
     ),
   srtWin: SrtWinConfigSchema.optional().describe(
-    'How to locate/invoke the srt-win helper binary. Omit to resolve the ' +
-      'packaged vendor binary; set when embedding srt-win into a multicall ' +
-      'binary.',
+    'How to locate/invoke the srt-win helper binary. `srtWin.path` is ' +
+      'required to use the Windows sandbox — your own (multicall) binary, ' +
+      'or the exported VENDORED_SRT_WIN_EXE constant for the packaged exe.',
   ),
 })
 
@@ -855,6 +1156,40 @@ export const SeccompConfigSchema = z.object({
 })
 
 /**
+ * An inert deny is fail-open, so a deny glob whose trailing separator leaves
+ * it matching nothing is rejected; the same glob as an allow fails closed,
+ * so the allow lists keep the plain path schema. Such an entry may also be
+ * the name of a path (`/w/[WIP]/keep/`), but only the disk can say so and
+ * validation does not ask it: the message gives the spelling read both ways.
+ */
+function addInertSlashedDenyGlobIssue(
+  value: string,
+  path: (string | number)[],
+  ctx: z.RefinementCtx,
+): void {
+  const onWindows = getPlatform() === 'windows'
+  const trailingSeparator = onWindows ? /[\\/]+$/ : /\/+$/
+  if (!trailingSeparator.test(value)) return
+  if (!containsGlobCharsForPlatform(value)) return
+  // Only absolute and `~`-rooted spellings reach a backend with the
+  // separator still attached: normalizePathForSandbox resolves a relative
+  // spelling through path.resolve, which drops it, so `build/*/` is live.
+  const rooted = onWindows
+    ? win32Path.isAbsolute(value)
+    : posixPath.isAbsolute(value)
+  if (!rooted && !value.startsWith('~')) return
+  ctx.addIssue({
+    code: z.ZodIssueCode.custom,
+    path,
+    message:
+      `Deny glob "${value}" ends in a separator, so as a pattern it can ` +
+      `match no path. Write "${value.replace(trailingSeparator, '')}", ` +
+      `which is also read as the path of that name where it exists, or add ` +
+      `a "**" segment to match at any depth.`,
+  })
+}
+
+/**
  * Main configuration schema for Sandbox Runtime validation
  */
 export const SandboxRuntimeConfigSchema = z
@@ -874,6 +1209,15 @@ export const SandboxRuntimeConfigSchema = z
       .boolean()
       .optional()
       .describe('Enable weaker nested sandbox mode (for Docker environments)'),
+    allowNestedUserNamespaces: z
+      .boolean()
+      .optional()
+      .describe(
+        'Let the sandboxed command create user namespaces of its own (Linux only), as a browser ' +
+          'sandbox, rootless podman or a nested bubblewrap does. This gives up the write denies against ' +
+          'a hostile command, which can then take the read-only binds that enforce denyWrite ' +
+          'out of its own view. Default: false.',
+      ),
     enableWeakerNetworkIsolation: z
       .boolean()
       .optional()
@@ -933,11 +1277,42 @@ export const SandboxRuntimeConfigSchema = z
         'Linux only: absolute path to the socat binary. ' +
           'When set, this path is used directly instead of resolving "socat" via PATH.',
       ),
+    javaAgentJarPath: binaryPathSchema
+      .optional()
+      .describe(
+        'macOS/Linux: absolute path to srt-proxy-agent.jar, the JVM agent ' +
+          'injected via JAVA_TOOL_OPTIONS so Java tools honor the proxy. ' +
+          'When set, used instead of looking under vendor/java-proxy-agent/. ' +
+          'For consumers that bundle sandbox-runtime and ship the jar separately.',
+      ),
     windows: WindowsConfigSchema.optional().describe(
       'Windows-specific settings (WFP sublayer, proxy port range).',
     ),
+    git: GitConfigSchema.optional().describe(
+      'Git configuration to inject via GIT_CONFIG_* env vars ' +
+        '(cross-platform). `safeDirectories` marks paths as ' +
+        '`safe.directory` without adding them to `filesystem.allowWrite`.',
+    ),
   })
   .superRefine((cfg, ctx) => {
+    // filesystem.disabled drops every filesystem rule, the credential file
+    // denies included (getFsReadConfig, getFsWriteConfig and
+    // computeWindowsFsAccessSet all short-circuit on it), so an inert deny
+    // under it is not a hole.
+    const fsEnforced = !cfg.filesystem.disabled
+    if (fsEnforced) {
+      // A marked entry is never a glob, so a separator at its end is the
+      // end of a name.
+      for (const [idx, p] of cfg.filesystem.denyRead.entries()) {
+        if (typeof p !== 'string') continue
+        addInertSlashedDenyGlobIssue(p, ['filesystem', 'denyRead', idx], ctx)
+      }
+      for (const [idx, p] of cfg.filesystem.denyWrite.entries()) {
+        if (typeof p !== 'string') continue
+        addInertSlashedDenyGlobIssue(p, ['filesystem', 'denyWrite', idx], ctx)
+      }
+    }
+
     const creds = cfg.credentials
     if (!creds) return
 
@@ -945,13 +1320,15 @@ export const SandboxRuntimeConfigSchema = z
     // allowedDomains — semantic (wildcard-aware) coverage, not literal
     // string membership, so `injectHosts: ['api.github.com']` is accepted
     // when `allowedDomains: ['*.github.com']`.
-    const allowed = cfg.network.allowedDomains
+    // Host-scoped view of the allowlist (":port" suffixes dropped) —
+    // injection is per-host, not per-port.
+    const allowedHosts = cfg.network.allowedDomains.map(stripDomainPatternPort)
     const checkSubset = (
       hosts: readonly string[],
       path: (string | number)[],
     ) => {
       for (const [i, host] of hosts.entries()) {
-        if (!isInjectHostCoveredByAllowedDomains(host, allowed)) {
+        if (!isInjectHostCoveredByAllowedDomains(host, allowedHosts)) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             path: [...path, i],
@@ -1009,8 +1386,10 @@ export const SandboxRuntimeConfigSchema = z
             }
           }
         } else if (
-          allowed.length > 0 &&
-          allowed.every(p => isInjectHostCoveredByAllowedDomains(p, exclude))
+          allowedHosts.length > 0 &&
+          allowedHosts.every(p =>
+            isInjectHostCoveredByAllowedDomains(p, exclude),
+          )
         ) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
@@ -1104,6 +1483,66 @@ export const SandboxRuntimeConfigSchema = z
             `credential file inside it.`,
         })
       }
+      // A `mode: 'deny'` path is unioned into the read-deny set and takes
+      // the same glob branches as filesystem.denyRead.
+      if (fsEnforced && f.mode === 'deny') {
+        addInertSlashedDenyGlobIssue(
+          f.path,
+          ['credentials', 'files', idx, 'path'],
+          ctx,
+        )
+      }
+    }
+
+    // awsPairs entries must reference whole-value masked env vars: the
+    // re-signer needs the fake value to BE the sentinel (exact-match
+    // trigger on the access key id in the credential scope) and the real
+    // value to be the entire secret. extract/decode entries violate both.
+    const seenPairVars = new Set<string>()
+    for (const [idx, pair] of (creds.awsPairs ?? []).entries()) {
+      const vars: Array<[string, string]> = [
+        ['accessKeyIdVar', pair.accessKeyIdVar],
+        ['secretAccessKeyVar', pair.secretAccessKeyVar],
+      ]
+      if (pair.sessionTokenVar !== undefined) {
+        vars.push(['sessionTokenVar', pair.sessionTokenVar])
+      }
+      for (const [field, name] of vars) {
+        const path = ['credentials', 'awsPairs', idx, field]
+        if (seenPairVars.has(name)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path,
+            message:
+              `"${name}" appears in more than one awsPairs slot (within ` +
+              `or across pairs) — each variable can fill exactly one slot.`,
+          })
+          continue
+        }
+        seenPairVars.add(name)
+        const entry = (creds.envVars ?? []).find(v => v.name === name)
+        if (entry === undefined || entry.mode !== 'mask') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path,
+            message:
+              `"${name}" does not reference a credentials.envVars entry ` +
+              `with mode "mask" — an AWS pair links already-masked ` +
+              `variables; add the entry (masking is the opt-in for ` +
+              `SigV4 re-signing).`,
+          })
+        } else if (entry.extract !== undefined || entry.decode !== undefined) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path,
+            message:
+              `"${name}" uses extract/decode, but an AWS pair member ` +
+              `must be masked whole-value: the SigV4 trigger is an ` +
+              `exact match of the fake access key id, and the signer ` +
+              `needs the entire real value.`,
+          })
+        }
+      }
     }
 
     // Masked credentials require the TLS-terminated proxy path so the real
@@ -1130,15 +1569,19 @@ export type MitmProxyConfig = z.infer<typeof MitmProxyConfigSchema>
 export type ParentProxyConfig = z.infer<typeof ParentProxyConfigSchema>
 export type NetworkConfig = z.infer<typeof NetworkConfigSchema>
 export type FilesystemConfig = z.infer<typeof FilesystemConfigSchema>
+export type FilesystemPathEntry = z.infer<typeof filesystemPathEntrySchema>
 export type CredentialMode = z.infer<typeof credentialModeSchema>
 export type CredentialFileConfig = z.infer<typeof CredentialFileConfigSchema>
 export type CredentialEnvVarConfig = z.infer<
   typeof CredentialEnvVarConfigSchema
 >
 export type CredentialsConfig = z.infer<typeof CredentialsConfigSchema>
+export type AwsPairConfig = z.infer<typeof AwsPairConfigSchema>
+export type Sigv4Config = z.infer<typeof Sigv4ConfigSchema>
 export type IgnoreViolationsConfig = z.infer<
   typeof IgnoreViolationsConfigSchema
 >
+export type GitConfig = z.infer<typeof GitConfigSchema>
 export type SeccompConfig = z.infer<typeof SeccompConfigSchema>
 export type SrtWinConfig = z.infer<typeof SrtWinConfigSchema>
 export type WindowsConfig = z.infer<typeof WindowsConfigSchema>

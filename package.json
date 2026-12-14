@@ -9,15 +9,18 @@
     "srt": "dist/cli.js"
   },
   "engines": {
-    "node": ">=20.11.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "build": "tsc && node vendor/seccomp/copy-diagnostics-manifests.mjs",
     "build:seccomp": "bun vendor/seccomp/build.ts",
     "build:srt-win": "bun vendor/srt-win/build.ts",
+    "build:java-agent": "bun vendor/java-proxy-agent/build.ts",
+    "build:srt-proxy": "bun build src/proxy-main.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --outfile dist/srt-proxy",
+    "build:srt-proxy-node": "bun build src/proxy-main.ts --target=node --format=esm --outfile dist/srt-proxy.mjs",
     "clean": "rm -rf dist",
     "test": "bun test",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "lint": "eslint 'src/**/*.ts' --fix --cache --cache-location=node_modules/.cache/.eslintcache",
     "lint:check": "eslint 'src/**/*.ts' --cache --cache-location=node_modules/.cache/.eslintcache",
     "format": "prettier --write 'src/**/*.ts' --cache --log-level warn",
@@ -29,6 +32,14 @@
     "commander": "^12.1.0",
     "node-forge": "^1.4.0",
     "zod": "^3.25.0"
+  },
+  "peerDependencies": {
+    "@microsoft/mxc-sdk": "^1.0.1"
+  },
+  "peerDependenciesMeta": {
+    "@microsoft/mxc-sdk": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@eslint/js": "^9.14.0",
@@ -56,6 +67,7 @@
     "vendor/seccomp/x64/apply-seccomp-fs-diagnostics",
     "vendor/seccomp/arm64/apply-seccomp-fs-diagnostics",
     "vendor/srt-win",
+    "vendor/java-proxy-agent",
     "README.md",
     "LICENSE"
   ],

@@ -242,7 +242,7 @@ test('trusted Linux bootstrap gives both bridges only a fixed shell/env, then fi
       expect(payloadEnv.get('MASKED')).toBe('fixture masked')
       expect(payloadEnv.get('PATH')).toBe('/work/fixtures/bin')
       expect(payloadEnv.get('HTTP_PROXY')).toBe(
-        'http://srt:fixture-proxy-token@localhost:3128',
+        'http://srt.cHJpbnRmIGZpeHR1cmU%3D:fixture-proxy-token@localhost:3128',
       )
     } finally {
       cleanupBwrapMountPoints()

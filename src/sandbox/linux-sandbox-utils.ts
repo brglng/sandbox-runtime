@@ -1,17 +1,27 @@
 import { quote } from '../utils/shell-quote.js'
 import { logForDebugging } from '../utils/debug.js'
+import { realPathOf, wayTo } from '../utils/real-path.js'
 import { whichSync } from '../utils/which.js'
 import { randomBytes } from 'node:crypto'
 import * as fs from 'fs'
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { tmpdir } from 'node:os'
+import { endianness, tmpdir } from 'node:os'
 import path, { join } from 'node:path'
+import { buildJavaToolOptions } from './java-proxy-agent.js'
+import { readNamesOf, writeNamesOf } from './path-entries.js'
 import {
   generateProxyEnvVars,
+  buildPosixGitSafeDirEnv,
   normalizePathForSandbox,
   isSymlinkOutsideBoundary,
   encodeSandboxedCommand,
+  attributionKeyFor,
+  isAbsenceErrno,
+  isAtOrUnder,
+  isStrictlyUnder,
+  properAncestors,
+  nameLocation,
 } from './sandbox-utils.js'
 import type {
   FsReadRestrictionConfig,
@@ -38,6 +48,9 @@ export interface LinuxNetworkBridgeContext {
 
 export interface LinuxSandboxParams {
   command: string
+  /** Attribution key encoded for violation correlation; defaults to
+   *  `command`. See MacOSSandboxParams.commandId. */
+  commandId?: string
   needsNetworkRestriction: boolean
   httpSocketPath?: string
   socksSocketPath?: string
@@ -47,6 +60,8 @@ export interface LinuxSandboxParams {
   proxyAuthToken?: string
   /** Path to the TLS-termination CA cert; injected as trust env vars. */
   caCertPath?: string
+  /** Path to the JVM proxy agent jar; injected via JAVA_TOOL_OPTIONS. */
+  javaAgentJarPath?: string
   readConfig?: FsReadRestrictionConfig
   writeConfig?: FsWriteRestrictionConfig
   /** Environment variable names to unset inside the sandbox (bwrap --unsetenv) */
@@ -64,8 +79,17 @@ export interface LinuxSandboxParams {
    */
   maskedFileStoreDir?: string
   enableWeakerNestedSandbox?: boolean
+  /** Lets the command undo the write denies: see {@link NESTED_USERNS_ENV}. */
+  allowNestedUserNamespaces?: boolean
   allowAllUnixSockets?: boolean
   binShell?: string
+  /**
+   * Directories to emit as `safe.directory` via `GIT_CONFIG_*` env
+   * vars (see {@link buildPosixGitSafeDirEnv}). Under `--unshare-user`
+   * the repo owner's uid is unmapped inside the sandbox, so git
+   * refuses with "detected dubious ownership" without this.
+   */
+  gitSafeDirectories?: readonly string[]
   /** Custom seccomp binary paths */
   seccompConfig?: SeccompConfig
   /** Absolute path to the bwrap binary (default: resolve "bwrap" via PATH) */
@@ -103,9 +127,8 @@ function findSymlinkInPath(
       const stats = fs.lstatSync(nextPath)
       if (stats.isSymbolicLink()) {
         // Check if this symlink is within an allowed write path
-        const isWithinAllowedPath = allowedWritePaths.some(
-          allowedPath =>
-            nextPath.startsWith(allowedPath + '/') || nextPath === allowedPath,
+        const isWithinAllowedPath = allowedWritePaths.some(allowedPath =>
+          isAtOrUnder(nextPath, allowedPath),
         )
         if (isWithinAllowedPath) {
           return nextPath
@@ -121,8 +144,8 @@ function findSymlinkInPath(
   return null
 }
 
-/** Bounded depth for chasing dangling symlink chains (kernel ELOOP limit). */
-const MAX_SYMLINK_RESOLUTION_DEPTH = 40
+/** As many missing names as one way is followed up from again. */
+const MAX_MISSING_NAMES_PASSED = 40
 
 /**
  * Canonicalize a deny path through symlinks before any mask or bind is
@@ -133,11 +156,24 @@ const MAX_SYMLINK_RESOLUTION_DEPTH = 40
  * directory" for relative link targets, ENOENT for absolute ones.
  *
  * Resolution: realpath when the full path exists; otherwise canonicalize the
- * deepest existing ancestor and re-join the missing components. A dangling
- * symlink along the way is chain-walked (bounded) so the deny lands where a
- * write through the link would actually create the file. Returns null when
- * the path cannot be canonicalized (e.g. a symlink cycle); callers should
- * skip such paths rather than emit a mask bwrap will reject.
+ * deepest existing ancestor and re-join the missing components.
+ *
+ * A dangling symlink along the way is followed as the kernel follows it, name
+ * by name, to the first name that is not there. What lies beyond that name is
+ * undecided, since whoever makes it decides where the way goes on. So the
+ * answer ends with it, and with the name that follows it if one does, which
+ * makes a directory of it: the caller's placeholder on the first missing
+ * component then keeps the whole way from coming about.
+ *
+ * A way that goes up again at once from the missing name is let pass by a
+ * directory put there as a placeholder. So that name goes to `alsoDenied`, to
+ * be denied for itself, and the way is followed on from where it would lead.
+ *
+ * A directory on the way that cannot be searched is the answer itself: what
+ * lies in it cannot be told, and denied whole it keeps its place and its mode.
+ *
+ * Returns null when the path cannot be canonicalized (a symlink cycle, a name
+ * that is no text). Callers fail closed on it.
  *
  * Unlike normalizePathForSandbox, this intentionally applies no
  * isSymlinkOutsideBoundary check: that check exists so allow paths can't
@@ -145,63 +181,78 @@ const MAX_SYMLINK_RESOLUTION_DEPTH = 40
  * removes access, and the mask must land on the inode that writes through
  * the symlink actually reach.
  */
-function resolveSymlinkedDenyPath(targetPath: string): string | null {
-  let current = targetPath
-  for (let i = 0; i < MAX_SYMLINK_RESOLUTION_DEPTH; i++) {
-    try {
-      return fs.realpathSync(current)
-    } catch {
-      // Some component is missing or dangling — canonicalize manually below.
-    }
+function resolveSymlinkedDenyPath(
+  targetPath: string,
+  alsoDenied?: string[],
+): string | null {
+  try {
+    return realPathOf(targetPath)
+  } catch {
+    // Some component is missing or dangling — canonicalize manually below.
+  }
 
-    // Find the deepest ancestor that fully resolves, collecting the missing
-    // suffix components (leaf first, so unshift keeps them in path order).
-    let ancestor = current
-    const remainder: string[] = []
-    let resolvedAncestor: string | null = null
-    while (resolvedAncestor === null) {
-      const parent = path.dirname(ancestor)
-      if (parent === ancestor) {
-        return null // reached the root without resolving anything
-      }
-      remainder.unshift(path.basename(ancestor))
-      ancestor = parent
-      try {
-        resolvedAncestor = fs.realpathSync(ancestor)
-      } catch {
-        // Keep walking up.
-      }
+  // Find the deepest ancestor that fully resolves, collecting the missing
+  // suffix components (leaf first, so unshift keeps them in path order).
+  let ancestor = targetPath
+  const remainder: string[] = []
+  let resolvedAncestor: string | null = null
+  while (resolvedAncestor === null) {
+    const parent = path.dirname(ancestor)
+    if (parent === ancestor) {
+      return null // reached the root without resolving anything
     }
-
-    // The first missing component may be a dangling symlink (lstat succeeds,
-    // realpath fails). Follow it and loop to re-canonicalize; otherwise the
-    // remainder is genuinely non-existent and the re-joined path is final.
-    const firstMissing = path.join(resolvedAncestor, remainder[0])
-    let linkTarget: string | null = null
+    remainder.unshift(path.basename(ancestor))
+    ancestor = parent
     try {
-      linkTarget = fs.readlinkSync(firstMissing)
+      resolvedAncestor = realPathOf(ancestor)
     } catch {
-      // Not a symlink — nothing left to resolve.
+      // Keep walking up.
     }
-    if (linkTarget === null) {
-      return path.join(resolvedAncestor, ...remainder)
+  }
+
+  // The first missing component may be a dangling symlink (lstat succeeds,
+  // realpath fails); otherwise the remainder is genuinely non-existent and
+  // the re-joined path is final.
+  const rejoined = path.join(resolvedAncestor, ...remainder)
+  try {
+    fs.readlinkSync(path.join(resolvedAncestor, remainder[0]))
+  } catch {
+    return rejoined // Not a symlink — nothing left to resolve.
+  }
+  let why: unknown = 'it goes up from too many names that are not there'
+  try {
+    let onward = rejoined
+    for (let i = 0; i < MAX_MISSING_NAMES_PASSED; i++) {
+      const { real, rest, notThere } = wayTo(onward)
+      if ((notThere as NodeJS.ErrnoException | undefined)?.code === 'EACCES') {
+        return real || '/'
+      }
+      const names = rest.filter(name => name !== '' && name !== '.')
+      if (names[1] !== '..') {
+        return [real, ...names.slice(0, 2)].join('/') || '/'
+      }
+      alsoDenied?.push(`${real}/${names[0]}`)
+      onward = [real, ...names.slice(2)].join('/')
     }
-    current = path.join(
-      path.resolve(path.dirname(firstMissing), linkTarget),
-      ...remainder.slice(1),
+  } catch (err) {
+    why = err
+  }
+  // Said by the pass that acts on it, not by the one that gathers.
+  if (alsoDenied === undefined) {
+    logForDebugging(
+      `[Sandbox Linux] Where a write to ${targetPath} would land cannot be settled: ${why}. The link on the way is masked instead, which can keep the sandbox from starting.`,
+      { level: 'warn' },
     )
   }
-  return null // symlink chain too long or cyclic
+  return null
 }
 
 /**
- * Check if any existing component in the path is a file (not a directory).
- * If so, the target path can never be created because you can't mkdir under a file.
- *
- * This handles the git worktree case: .git is a file, so .git/hooks can never
- * exist and there's nothing to deny.
+ * The first existing component of the path that is not a directory, if there
+ * is one. Nothing can be created below it for as long as it is there: a git
+ * worktree's `.git` is a file, so there is no `.git/hooks`.
  */
-function hasFileAncestor(targetPath: string): boolean {
+function fileOnTheWay(targetPath: string): string | undefined {
   const parts = targetPath.split(path.sep)
   let currentPath = ''
 
@@ -209,11 +260,7 @@ function hasFileAncestor(targetPath: string): boolean {
     if (!part) continue // Skip empty parts (leading /)
     const nextPath = currentPath + path.sep + part
     try {
-      const stat = fs.statSync(nextPath)
-      if (stat.isFile() || stat.isSymbolicLink()) {
-        // This component exists as a file — nothing below it can be created
-        return true
-      }
+      if (!fs.statSync(nextPath).isDirectory()) return nextPath
     } catch {
       // Path doesn't exist — stop checking
       break
@@ -221,7 +268,7 @@ function hasFileAncestor(targetPath: string): boolean {
     currentPath = nextPath
   }
 
-  return false
+  return undefined
 }
 
 /**
@@ -248,11 +295,562 @@ function findFirstNonExistentComponent(targetPath: string): string {
   return targetPath // Shouldn't reach here if called correctly
 }
 
+/** What the placeholder for an absent deny path is mounted on. */
+enum MountPointKind {
+  /** A file made on the host for it, which /dev/null goes on. */
+  File = 'file',
+  /** A directory made on the host for it, which an empty one goes on. */
+  Directory = 'directory',
+  /** The file above the path, which goes on itself. Nothing is made. */
+  Held = 'held',
+  /** None can be made. Nothing is mounted; what lies above is still pinned. */
+  Unmakeable = 'unmakeable',
+}
+/** The kinds that are made on the host. */
+type MadeMountPointKind = MountPointKind.File | MountPointKind.Directory
+
+/** open(2)'s O_PATH on x86-64 and arm64; node:fs does not name it. Where the
+ * bit means something else the open is an ordinary one or fails, and a failure
+ * keeps the placeholder. */
+const O_PATH = 0o10000000
+/** statfs(2)'s type for 9p, which is how WSL 2 mounts a Windows drive. */
+const V9FS_MAGIC = 0x01021997
+
+/**
+ * The kind of mount point that can be made at `dest`, an absent path whose
+ * parent is there: `wanted`, a directory where only a file is refused, or
+ * unmakeable. bubblewrap makes it on the host as this user, before the command
+ * runs, and exits if it cannot.
+ *
+ * Unmakeable only where the refusal is not this user's to lift, so that the
+ * command cannot create `dest` either; `wanted` on any doubt (see
+ * mountPointFor).
+ */
+function makeableMountPoint(
+  dest: string,
+  wanted: MadeMountPointKind,
+): MadeMountPointKind | MountPointKind.Unmakeable {
+  /** The errno `attempt` is refused with. Any other failure is a doubt. */
+  const refusalOf = (attempt: () => void): string | undefined => {
+    try {
+      attempt()
+      return undefined
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') return code
+      throw err
+    }
+  }
+  let fd: number | undefined
+  try {
+    // One descriptor answers every question, through /proc: a command still
+    // running could put another directory at the path between two of them.
+    // Its link differs from the path when a symlink was followed on the way.
+    fd = fs.openSync(
+      path.dirname(dest),
+      O_PATH | fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY,
+    )
+    const parent = `/proc/self/fd/${fd}`
+    if (fs.readlinkSync(parent) !== path.dirname(dest)) return wanted
+    const { uid, mode } = fs.fstatSync(fd)
+    // What the kernel asks of a directory before it creates anything in it.
+    const refusal = refusalOf(() =>
+      fs.accessSync(parent, fs.constants.W_OK | fs.constants.X_OK),
+    )
+
+    if (fs.statfsSync(parent).type !== V9FS_MAGIC) {
+      // EACCES is the word of the mode or an ACL, which the owner can change,
+      // and bubblewrap's user namespace overrides it for the owner. A
+      // read-only file system (EROFS) and an immutable directory (EPERM)
+      // refuse whoever asks from in there.
+      return refusal === undefined ||
+        (refusal === 'EACCES' && uid === process.geteuid?.())
+        ? wanted
+        : MountPointKind.Unmakeable
+    }
+
+    // On a Windows drive the Windows ACL decides, and nothing on this side
+    // tells it: every directory there is this user's, with a mode that lets it
+    // write, also one that takes subfolders and no files. So the mount point
+    // is made here instead of by bubblewrap, which finds it there.
+    if (refusal === undefined) {
+      const entry = `${parent}/${path.basename(dest)}`
+      if (
+        wanted === MountPointKind.File &&
+        refusalOf(() => fs.closeSync(fs.openSync(entry, 'wx', 0o444))) ===
+          undefined
+      ) {
+        return MountPointKind.File
+      }
+      if (refusalOf(() => fs.mkdirSync(entry)) === undefined) {
+        return MountPointKind.Directory
+      }
+    }
+    // The name may be refused for a reason that passes. The folder is beyond
+    // this user when it may not even be given the mode it has.
+    return refusalOf(() => fs.chmodSync(parent, mode & 0o7777)) === undefined
+      ? wanted
+      : MountPointKind.Unmakeable
+  } catch {
+    return wanted
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+  }
+}
+
+/** What the `.git` of a directory is, and so what is denied there. */
 // Track mount points created by bwrap for non-existent deny paths.
 // When bwrap does --ro-bind /dev/null /nonexistent/path, it creates an empty
 // file on the host as a mount point. These persist after bwrap exits and must
 // be cleaned up explicitly.
 const bwrapMountPoints: Set<string> = new Set()
+
+// The source of the empty-directory mount points: at most one at a time, made
+// on first use, reused while a sandbox is running, and removed with the mount
+// points — never before, because a live bind's source must stay.
+// generateFilesystemArgs pins it read-only inside every sandbox that uses it.
+let emptyMountSourceDir: string | undefined
+
+function ensureEmptyMountSourceDir(): string {
+  if (emptyMountSourceDir !== undefined) {
+    // Revalidated, not trusted: the path is under the system temp dir, which
+    // sandboxed commands commonly can write, and bwrap resolves a bind source
+    // on the HOST, so a directory swapped for a symlink between two wraps
+    // would publish whatever it points at. Anything that is not our own
+    // private empty directory is left where it is: it is not ours to delete.
+    try {
+      const stat = fs.lstatSync(emptyMountSourceDir)
+      if (
+        stat.isDirectory() &&
+        stat.uid === process.getuid?.() &&
+        (stat.mode & 0o077) === 0 &&
+        fs.readdirSync(emptyMountSourceDir).length === 0
+      ) {
+        return emptyMountSourceDir
+      }
+    } catch {
+      // Gone, or no longer inspectable: make a new one below.
+    }
+    logForDebugging(
+      `[Sandbox Linux] Not reusing the empty-directory mount source, it is gone or no longer our own empty directory: ${emptyMountSourceDir}`,
+    )
+  }
+  emptyMountSourceDir = fs.mkdtempSync(path.join(tmpdir(), 'claude-empty-'))
+  // mkdtemp asks for 0700 but the umask applies, so under `umask 0200` the
+  // directory lands on 0500. Set the mode here rather than let the check
+  // above reject the directory this call has just made.
+  fs.chmodSync(emptyMountSourceDir, 0o700)
+  return emptyMountSourceDir
+}
+
+export const CAP_SETFCAP = 31
+
+// This process's bounding set unioned with its inheritable set, read once —
+// see processHasBoundingCapability for why those two. Only prctl(CAPBSET_DROP)
+// and capset move them and this library calls neither, and without the memo
+// the read is a synchronous open of /proc/self/status on the path of every
+// wrapped command. Only a successful read is stored, so a transient failure
+// does not latch "no capabilities" for the life of the process.
+let boundingCapabilities: bigint | undefined
+let capabilityReadFailureLogged = false
+
+/**
+ * Whether this process holds `cap` in its bounding or inheritable set (Linux).
+ *
+ * bwrap is reached by execve, and for a euid-0 caller the kernel recomputes
+ * the new permitted set from the bounding and inheritable sets, discarding
+ * what the caller itself had permitted. Those two sets are therefore what
+ * decides which capabilities bwrap holds when it writes its uid map; CapPrm
+ * and CapEff do not, and for any process itself reached by exec as root they
+ * merely repeat the union.
+ */
+export function processHasBoundingCapability(cap: number): boolean {
+  let bits = boundingCapabilities
+  if (bits === undefined) {
+    let failure = 'has no CapBnd or CapInh line'
+    try {
+      bits = boundingCapabilitiesFromStatus(
+        fs.readFileSync('/proc/self/status', 'utf8'),
+      )
+      boundingCapabilities = bits
+    } catch (e) {
+      failure = `could not be read (${String(e)})`
+    }
+    if (bits === undefined) {
+      if (!capabilityReadFailureLogged) {
+        capabilityReadFailureLogged = true
+        logForDebugging(
+          `[Sandbox Linux] /proc/self/status ${failure} - assuming this process holds no capabilities`,
+          { level: 'warn' },
+        )
+      }
+      return false
+    }
+  }
+  return ((bits >> BigInt(cap)) & 1n) === 1n
+}
+
+/**
+ * The capability set an execve gives a euid-0 caller's child, parsed out of a
+ * `/proc/<pid>/status`: CapBnd unioned with CapInh. `undefined` when either
+ * line is absent. CapPrm and CapEff are deliberately not consulted — see
+ * processHasBoundingCapability.
+ */
+export function boundingCapabilitiesFromStatus(
+  status: string,
+): bigint | undefined {
+  const bounding = status.match(/^CapBnd:\s*([0-9a-fA-F]+)\s*$/m)
+  const inheritable = status.match(/^CapInh:\s*([0-9a-fA-F]+)\s*$/m)
+  return bounding && inheritable
+    ? BigInt('0x' + bounding[1]) | BigInt('0x' + inheritable[1])
+    : undefined
+}
+
+/**
+ * The bwrap capability list. Always `--cap-drop ALL`, which for a non-root
+ * caller is bwrap's default anyway. `--cap-add CAP_SETFCAP` for the whole
+ * bwrap invocation — the outer shell and the two socat relays hold it too —
+ * when the caller is uid 0, the seccomp helper is in use and the capability
+ * survives into bwrap: the helper's nested user namespace maps uid 0, which
+ * Linux 5.12 and the distribution kernels that backported it allow only from
+ * a creator holding CAP_SETFCAP. Under the helper a uid-0 caller's command
+ * therefore has a full set inside that nested namespace, which is
+ * identity-mapped to the caller's uid 0, and the filesystem policy there
+ * rests on the helper's namespaces filter refusing the calls that change a
+ * mount tree: the nested namespace's locked mount copies refuse the unmount
+ * of any one of them, not the whole tree being moved aside. Without the
+ * helper (`allowAllUnixSockets`, or no usable helper binary) the command runs
+ * in bwrap's own namespaces and `--cap-drop ALL` is what stops it unmounting
+ * a deny.
+ *
+ * Pure: `hasSetfcap` is decided by the caller, which is also where the
+ * missing-capability case is reported once per process.
+ */
+export function capabilityArgs({
+  euid,
+  hasSetfcap,
+  usesSeccompHelper,
+}: {
+  euid: number | undefined
+  hasSetfcap: boolean
+  usesSeccompHelper: boolean
+}): string[] {
+  const args = ['--cap-drop', 'ALL']
+  if (euid !== 0) return args
+  if (!hasSetfcap) return args
+  if (usesSeccompHelper) args.push('--cap-add', 'CAP_SETFCAP')
+  return args
+}
+
+// Latch for the predicted case: once per process, not once per command.
+let setfcapMissingLogged = false
+
+// A uid-0 caller whose bounding set lacks CAP_SETFCAP cannot sandbox
+// anything: bwrap's own --unshare-user writes a uid map containing uid 0, and
+// so does the seccomp helper's nested namespace, and a kernel that enforces
+// the requirement refuses both unless the namespace's creator held the
+// capability. allowAllUnixSockets does not avoid it — it only drops the
+// helper, not bwrap's own user namespace. Worded for both the predicted case
+// (the debug warning on the path of a wrapped command) and the confirmed one
+// (checkLinuxDependencies, after bubblewrap has actually refused).
+export const CAP_SETFCAP_MISSING_MESSAGE =
+  "running as uid 0 without CAP_SETFCAP in this process's capability bounding set - on " +
+  'kernels that enforce the CAP_SETFCAP requirement for mapping uid 0 into a user namespace ' +
+  '(Linux 5.12 and distribution backports) every sandboxed command fails while writing a uid ' +
+  'map ("Operation not permitted"). Grant CAP_SETFCAP to this process, or run as a non-root user'
+
+/**
+ * Linux's per-argument cap, MAX_ARG_STRLEN: 32 pages, so 128 KiB on most
+ * kernels and up to 2 MiB with 64 KiB pages. The page size is AT_PAGESZ in
+ * /proc/self/auxv (pairs of native words); 4 KiB, the smallest, if unreadable.
+ */
+let linuxMaxArgStrlen: number | undefined
+function maxArgStrlen(): number {
+  if (linuxMaxArgStrlen === undefined) {
+    const AT_PAGESZ = 6
+    let pageSize = 4096
+    try {
+      const auxv = fs.readFileSync('/proc/self/auxv')
+      const wordBytes = /64|s390x/.test(process.arch) ? 8 : 4
+      // Buffer reads at most 6 bytes as a number; no value needed here is wider.
+      const low = Math.min(wordBytes, 6)
+      const word = (at: number): number =>
+        endianness() === 'BE'
+          ? auxv.readUIntBE(at + wordBytes - low, low)
+          : auxv.readUIntLE(at, low)
+      for (let at = 0; at + 2 * wordBytes <= auxv.length; at += 2 * wordBytes) {
+        if (word(at) === AT_PAGESZ) {
+          pageSize = word(at + wordBytes)
+          break
+        }
+      }
+    } catch {
+      // No /proc: the smallest page size only moves a profile to the file
+      // sooner than it had to.
+    }
+    linuxMaxArgStrlen = 32 * pageSize
+  }
+  return linuxMaxArgStrlen
+}
+
+/**
+ * Room left below the cap when deciding whether the profile stays on the
+ * command line: the embedder may put a prefix of its own (`exec`, `cd x &&`,
+ * an assignment) in the same argument.
+ */
+const ARG_HEADROOM_BYTES = 4096
+
+/** bwrap's cap on parsed words, the command line and `--args` file together. */
+const BWRAP_MAX_ARGS = 9000
+
+/**
+ * The fd the `--args` file is opened on: a single digit, since dash rejects
+ * multi-digit redirections, and high, since embedders hand the command low
+ * fds of their own (an extra stdio pipe, a helper as `/proc/self/fd/3`).
+ */
+const BWRAP_ARGS_FD = 9
+
+/**
+ * Linux's O_TMPFILE, which neither Node nor Bun exposes in `fs.constants`:
+ * the asm-generic __O_TMPFILE, the value on every architecture they build
+ * for Linux, together with the O_DIRECTORY the flag is defined to carry — a
+ * kernel or filesystem that does not know it therefore fails the open on the
+ * directory rather than creating a named file.
+ */
+const O_TMPFILE = 0o20000000 | fs.constants.O_DIRECTORY
+
+/**
+ * The `--args` profiles this process holds open.
+ *
+ * A profile is an unnamed file (O_TMPFILE): written at wrap time, kept open
+ * here, and opened again by the string bwrap runs through
+ * `/proc/<pid>/fd/<n>`, which is a fresh read-only description of the same
+ * inode at offset 0. Nothing is named at any point, so there is nothing for
+ * anyone to substitute between the wrap and the execution — not a sandbox
+ * that renames an ancestor of tmpdir, not a sandbox another process of the
+ * same user launched with tmpdir writable. Every sandbox this library starts
+ * has its own PID namespace and a fresh /proc, so none of them can reach
+ * /proc/<this pid> either.
+ *
+ * Fds close when the sandboxes of a batch are cleaned up, and fd numbers are
+ * reused: a string kept past its cleanup and run later opens whatever the
+ * number means by then — nothing (the redirection fails and the command does
+ * not run), something bwrap refuses, or another profile of this process,
+ * never one from outside it.
+ */
+const bwrapArgsFds: Set<number> = new Set()
+
+/** Where the string bwrap runs opens the profile held on `fd`. */
+function bwrapArgsProfilePath(fd: number): string {
+  return `/proc/${process.pid}/fd/${fd}`
+}
+
+/**
+ * Writes `mountWords` NUL-separated to an unnamed file and returns the fd it
+ * stays open on. Throws when no directory takes an O_TMPFILE file, or when
+ * the profile cannot be opened again through /proc: there is no named-file
+ * fallback, and before any of this an over-long profile failed with E2BIG
+ * anyway. The check is this process's own open; a child's can still be
+ * refused (a process made non-dumpable owns its /proc entries as root), and
+ * the string then fails in the redirection and runs no command.
+ */
+function openBwrapArgsProfile(mountWords: string[]): number {
+  const contents = mountWords.map(word => word + '\0').join('')
+  const failures: string[] = []
+  for (const dir of new Set([tmpdir(), '/dev/shm'])) {
+    let fd: number
+    try {
+      fd = fs.openSync(dir, O_TMPFILE | fs.constants.O_RDWR, 0o600)
+    } catch (error) {
+      failures.push(`${dir}: ${errorText(error)}`)
+      continue
+    }
+    try {
+      fs.writeFileSync(fd, contents)
+      // Read-only from here: this process is done writing it.
+      fs.fchmodSync(fd, 0o400)
+      // The string opens this path. Fail now, where the caller is told why,
+      // rather than when the command runs.
+      fs.closeSync(fs.openSync(bwrapArgsProfilePath(fd), fs.constants.O_RDONLY))
+    } catch (error) {
+      failures.push(`${dir}: ${errorText(error)}`)
+      fs.closeSync(fd)
+      continue
+    }
+    bwrapArgsFds.add(fd)
+    return fd
+  }
+  throw new Error(
+    `no unnamed file could be opened for it (${failures.join('; ')})`,
+  )
+}
+
+function closeBwrapArgsProfile(fd: number): void {
+  bwrapArgsFds.delete(fd)
+  try {
+    fs.closeSync(fd)
+  } catch {
+    // Already closed: nothing left to release.
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Why a bubblewrap profile could not be run. */
+export type LinuxSandboxProfileErrorCode =
+  /** More arguments than bubblewrap parses, on the line or through a file. */
+  | 'too_many_arguments'
+  /** A mount path holds a NUL byte, which no carrier of arguments can hold. */
+  | 'nul_in_path'
+  /**
+   * No unnamed file could be opened to carry the mounts: passing (this
+   * process is out of descriptors) or lasting (no directory on this host
+   * takes one). The error on `.cause` names each directory tried and what it
+   * said.
+   */
+  | 'args_file_unavailable'
+  /** The line does not fit one shell argument even with the mounts in a file. */
+  | 'command_too_long'
+
+/**
+ * Thrown when a Linux bubblewrap profile cannot be run on this host: what the
+ * configuration expands to is past a limit, or, for `command_too_long` and `nul_in_path`,
+ * what the caller passed in is. The command was not run and no
+ * profile file stays open, so do not run the per-command cleanup
+ * (`cleanupAfterCommand()`, `cleanupBwrapMountPoints()`) for a wrap that
+ * threw: it would release a second time, and a sandbox still running would
+ * lose its mount points. Branch on `.code`, never on `.message`, which
+ * carries the sizes of the moment. Other wrap-time failures (a shell that is
+ * not on PATH, a bridge socket that is gone) are plain Errors.
+ */
+export class LinuxSandboxProfileError extends Error {
+  readonly code: LinuxSandboxProfileErrorCode
+  declare readonly cause?: unknown
+  constructor(
+    code: LinuxSandboxProfileErrorCode,
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message)
+    this.name = 'LinuxSandboxProfileError'
+    this.code = code
+    if (cause !== undefined) {
+      // Non-enumerable, as a native `cause` is. Once the compile target is
+      // ES2022 this is `super(message, { cause })`.
+      Object.defineProperty(this, 'cause', {
+        value: cause,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      })
+    }
+  }
+}
+
+/**
+ * Thrown by the wrap when the host changed its working directory while the
+ * profile was being prepared. Nothing has been handed out or left on
+ * the host by then. `SandboxManager` starts the wrap over.
+ */
+export class WorkingDirectoryChanged extends Error {
+  constructor() {
+    super('The working directory changed while the command was being wrapped')
+    this.name = 'WorkingDirectoryChanged'
+  }
+}
+
+/**
+ * The shell string that runs bwrap with `bwrapArgs`, which the caller runs
+ * as one argument of `sh -c`. When that would not fit the kernel's
+ * per-argument cap, the words in `mounts` (a slice of `bwrapArgs`) go to an
+ * unnamed file this process holds open (see `bwrapArgsFds`) and bwrap reads
+ * them through `--args` at the same position; the string opens that file
+ * again through /proc. Every other word, the per-command environment and the
+ * command among them, stays on the line. The result stays a simple command,
+ * so a prefix (`exec`, `timeout 30`) or a suffix (`&& next`) still composes.
+ * Throws {@link LinuxSandboxProfileError} when the profile cannot run.
+ */
+function renderBwrapInvocation(
+  bwrapBinary: string,
+  bwrapArgs: string[],
+  mounts: { start: number; end: number },
+  trusted: boolean,
+): string {
+  if (bwrapArgs.length > BWRAP_MAX_ARGS) {
+    throw new LinuxSandboxProfileError(
+      'too_many_arguments',
+      `Sandbox profile has ${bwrapArgs.length} bwrap arguments and bwrap accepts at most ${BWRAP_MAX_ARGS} (about ${BWRAP_MAX_ARGS / 3} mounts). Each configured path takes about three arguments, and each environment variable two.`,
+    )
+  }
+  const mountWords = bwrapArgs.slice(mounts.start, mounts.end)
+  // A command line ends at a NUL and bwrap splits an args file on one, so the
+  // word is cut short on the line and becomes several options in the file.
+  if (mountWords.some(word => word.includes('\0'))) {
+    throw new LinuxSandboxProfileError(
+      'nul_in_path',
+      'Sandbox profile contains a path with a NUL byte, which neither a command line nor a file of bwrap arguments can carry',
+    )
+  }
+  const inline = quote([bwrapBinary, ...bwrapArgs])
+  const inlineBytes = Buffer.byteLength(inline, 'utf8')
+  const limit = maxArgStrlen() - 1
+  if (inlineBytes <= limit - ARG_HEADROOM_BYTES) {
+    return inline
+  }
+
+  const tooLong = `Sandbox profile is too long for the command line (${inlineBytes} bytes; past ${limit - ARG_HEADROOM_BYTES} it goes through a file)`
+  if (trusted) {
+    throw new LinuxSandboxProfileError(
+      'command_too_long',
+      `Trusted ${tooLong[0]?.toLowerCase()}${tooLong.slice(1)}; the args-file launcher is not used in trusted mode`,
+    )
+  }
+  // `--args <fd>` are two more words.
+  if (bwrapArgs.length + 2 > BWRAP_MAX_ARGS) {
+    throw new LinuxSandboxProfileError(
+      'too_many_arguments',
+      `${tooLong} and, passed through a file, would exceed the ${BWRAP_MAX_ARGS} arguments bwrap accepts. Each configured path takes about three arguments, and each environment variable two.`,
+    )
+  }
+  let argsFd: number
+  try {
+    argsFd = openBwrapArgsProfile(mountWords)
+  } catch (error) {
+    throw new LinuxSandboxProfileError(
+      'args_file_unavailable',
+      `${tooLong} and cannot be passed through a file: ${errorText(error)}`,
+      error,
+    )
+  }
+  // /bin/sh opens the profile on the fd and execs bwrap, which reads it to
+  // EOF and closes it before running the command.
+  const viaArgsFile = quote([
+    '/bin/sh',
+    '-c',
+    `exec ${BWRAP_ARGS_FD}<"$1" && shift && exec "$@"`,
+    'srt-args',
+    bwrapArgsProfilePath(argsFd),
+    bwrapBinary,
+    ...bwrapArgs.slice(0, mounts.start),
+    '--args',
+    String(BWRAP_ARGS_FD),
+    ...bwrapArgs.slice(mounts.end),
+  ])
+  const viaArgsFileBytes = Buffer.byteLength(viaArgsFile, 'utf8')
+  if (viaArgsFileBytes > limit) {
+    closeBwrapArgsProfile(argsFd)
+    throw new LinuxSandboxProfileError(
+      'command_too_long',
+      `Sandboxed command is too long for one shell argument even with the mounts passed through a file (${viaArgsFileBytes} bytes; the limit here is ${limit})`,
+    )
+  }
+  logForDebugging(
+    `[Sandbox Linux] bwrap mounts moved to an unnamed file, read through ${bwrapArgsProfilePath(argsFd)} on bwrap's fd ${BWRAP_ARGS_FD}: the command line would be ${inlineBytes} bytes as one argument`,
+  )
+  return viaArgsFile
+}
 
 // Number of wrapped commands that have been generated but whose cleanup has
 // not yet run. cleanupBwrapMountPoints() defers file deletion while this is
@@ -302,6 +900,7 @@ function registerExitCleanupHandler(): void {
  *
  * Pass `{ completed: false }` during manager teardown to leave other commands'
  * counts untouched. `{ force: true }` is reserved for process exit.
+ * Also closes completed wraps’ `--args` profiles.
  */
 export function cleanupBwrapMountPoints(opts?: {
   force?: boolean
@@ -351,6 +950,36 @@ export function cleanupBwrapMountPoints(opts?: {
     }
   }
   bwrapMountPoints.clear()
+  if (emptyMountSourceDir !== undefined) {
+    try {
+      // rmdirSync, not a recursive remove: it neither follows a symlink nor
+      // descends, so a path that is no longer our empty directory is left
+      // exactly as found.
+      fs.rmdirSync(emptyMountSourceDir)
+      logForDebugging(
+        `[Sandbox Linux] Cleaned up the empty-directory mount source: ${emptyMountSourceDir}`,
+      )
+      emptyMountSourceDir = undefined
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOTEMPTY') {
+        logForDebugging(
+          `[Sandbox Linux] Left the empty-directory mount source behind, something has written into it: ${emptyMountSourceDir}`,
+        )
+      }
+      // Forget the path only when there is nothing left to remove. ENOTEMPTY,
+      // EACCES and EBUSY (a forced cleanup while a live sandbox still pins the
+      // source) leave it ours to try again; the revalidation on next use
+      // decides whether it can be reused.
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        emptyMountSourceDir = undefined
+      }
+    }
+  }
+
+  for (const argsFd of [...bwrapArgsFds]) {
+    closeBwrapArgsProfile(argsFd)
+  }
 }
 
 /**
@@ -368,6 +997,13 @@ export type LinuxDependencyStatus = {
 export type SandboxDependencyCheck = {
   warnings: string[]
   errors: string[]
+  /** Windows: the error in `errors` that asks for the install to be re-run. */
+  reinstallRequired?: string
+  /**
+   * Windows: the error in `errors` that says the installed loopback mode
+   * is not the configured `network.allowLocalBinding`.
+   */
+  loopbackMismatch?: string
 }
 
 /**
@@ -447,66 +1083,18 @@ export function checkLinuxDependencies(
     warnings.push('seccomp not available - unix socket access not restricted')
   }
 
-  if (usableBwrap !== null) {
-    const euid = process.geteuid?.()
-    const uid0Error = uid0SandboxError({
-      euid,
-      hasSetfcap: euid === 0 && processHasSetfcap(),
-      bwrap: usableBwrap,
-      trusted,
-    })
-    if (uid0Error !== null) errors.push(uid0Error)
-    const version = probeBwrapVersion(usableBwrap, trusted)
-    if (version !== null && isOutdatedBwrapVersion(version)) {
-      warnings.push(
-        `bubblewrap ${version} at ${usableBwrap} is older than ` +
-          `${OLDEST_FULLY_SUPPORTED_BWRAP_VERSION}: a denyRead entry or credential ` +
-          'mask naming a path that is not a regular file (a fifo, socket or device ' +
-          'node) cannot be applied on it. Everything else is unaffected',
-      )
-    }
-  }
+  const uid0Error = uid0SandboxError({
+    euid: process.geteuid?.(),
+    hasSetfcap: processHasBoundingCapability(CAP_SETFCAP),
+    bwrap: usableBwrap,
+    trusted,
+  })
+  if (uid0Error !== null) errors.push(uid0Error)
+
+  const outdated = outdatedBwrapWarning(usableBwrap, trusted)
+  if (outdated !== null) warnings.push(outdated)
 
   return { warnings, errors }
-}
-
-const CAP_SETFCAP = 31n
-const CAP_SETFCAP_MISSING_MESSAGE =
-  "running as uid 0 without CAP_SETFCAP in this process's capability bounding set - on " +
-  'kernels that enforce the CAP_SETFCAP requirement for mapping uid 0 into a user namespace ' +
-  '(Linux 5.12 and distribution backports) every sandboxed command fails while writing a uid ' +
-  'map ("Operation not permitted"). Grant CAP_SETFCAP to this process, or run as a non-root user'
-
-let boundingCapabilities: bigint | undefined
-let capabilityReadFailureLogged = false
-
-function processHasSetfcap(): boolean {
-  if (boundingCapabilities === undefined) {
-    let failure = 'has no CapBnd or CapInh line'
-    try {
-      const status = fs.readFileSync('/proc/self/status', 'utf8')
-      // execve as uid 0 derives the new permitted set from these two sets.
-      const bounding = status.match(/^CapBnd:\s*([0-9a-fA-F]+)\s*$/m)
-      const inheritable = status.match(/^CapInh:\s*([0-9a-fA-F]+)\s*$/m)
-      if (bounding && inheritable) {
-        boundingCapabilities =
-          BigInt(`0x${bounding[1]}`) | BigInt(`0x${inheritable[1]}`)
-      }
-    } catch (e) {
-      failure = `could not be read (${String(e)})`
-    }
-    if (boundingCapabilities === undefined) {
-      if (!capabilityReadFailureLogged) {
-        capabilityReadFailureLogged = true
-        logForDebugging(
-          `[Sandbox Linux] /proc/self/status ${failure} - assuming this process holds no capabilities`,
-          { level: 'warn' },
-        )
-      }
-      return false
-    }
-  }
-  return ((boundingCapabilities >> CAP_SETFCAP) & 1n) === 1n
 }
 
 function bwrapProbeCacheKey(
@@ -520,7 +1108,7 @@ function bwrapProbeCacheKey(
 }
 
 // The version only controls a warning. Cache even an unavailable answer.
-const OLDEST_FULLY_SUPPORTED_BWRAP_VERSION = '0.5.0'
+export const OLDEST_FULLY_SUPPORTED_BWRAP_VERSION = '0.5.0'
 const bwrapVersions = new Map<string, string | null>()
 
 function probeBwrapVersion(
@@ -554,6 +1142,16 @@ function isOutdatedBwrapVersion(version: string): boolean {
   return false
 }
 
+function outdatedBwrapWarning(
+  bwrap: string | null,
+  trusted?: TrustedLinuxLauncher,
+): string | null {
+  if (bwrap === null) return null
+  const version = probeBwrapVersion(bwrap, trusted)
+  if (version === null || !isOutdatedBwrapVersion(version)) return null
+  return `bubblewrap ${version} at ${bwrap} is older than ${OLDEST_FULLY_SUPPORTED_BWRAP_VERSION}: a denyRead entry or credential mask naming a path that is not a regular file (a fifo, socket or device node) cannot be applied on it. Everything else is unaffected`
+}
+
 export function uid0SandboxError({
   euid,
   hasSetfcap,
@@ -562,10 +1160,10 @@ export function uid0SandboxError({
 }: {
   euid: number | undefined
   hasSetfcap: boolean
-  bwrap: string
+  bwrap: string | null
   trusted?: TrustedLinuxLauncher
 }): string | null {
-  if (euid !== 0 || hasSetfcap) return null
+  if (euid !== 0 || hasSetfcap || bwrap === null) return null
   const refusal = probeUid0UserNamespace(bwrap, trusted)
   if (refusal === null) return null
   return refusal
@@ -610,7 +1208,7 @@ function probeUid0UserNamespace(
 const disableUsernsProbes = new Map<string, boolean>()
 let noUsernsLimitLogged = false
 
-function bwrapCanDisableUserns(
+export function bwrapCanDisableUserns(
   bwrap: string,
   trusted?: TrustedLinuxLauncher,
 ): boolean {
@@ -827,6 +1425,28 @@ export async function initializeLinuxNetworkBridge(
 }
 
 /**
+ * Read by the seccomp helper, never by this process. The write denies are
+ * read-only binds, and a bind protects a path only in the mount namespace it
+ * was made in. Creating a user namespace takes no capability and gives a full
+ * set over a private copy of the mount tree, from which the binds can be
+ * detached all at once; a directory opened beforehand then reaches the denied
+ * names. So by default the helper refuses the calls with a seccomp filter and
+ * sets user.max_user_namespaces to zero in the namespace it made. `1` lifts
+ * both. A wrap with no helper gives bubblewrap --disable-userns instead.
+ */
+const NESTED_USERNS_ENV = 'SRT_ALLOW_NESTED_USERNS'
+
+/**
+ * The assignment the helper's command line starts with, so that the variable
+ * holds what the configuration says: the wrap reaches the helper through a
+ * shell, whose start-up files (BASH_ENV) could set it after bubblewrap cleared
+ * it, and an assignment before a command is made after those.
+ */
+function helperEnvironmentPrefix(allowNestedUserNamespaces: boolean): string {
+  return `${NESTED_USERNS_ENV}=${allowNestedUserNamespaces ? '1' : '0'} `
+}
+
+/**
  * Resolve how to invoke apply-seccomp: either a standalone binary path, or a
  * multicall-binary prefix that dispatches on the ARGV0 env var.
  *
@@ -852,6 +1472,50 @@ function resolveApplySeccompPrefix(
 }
 
 /**
+ * Shell lines that return once both relays listen, given their process ids in
+ * `$_srt_http` and `$_srt_socks`. The relays are started in the background,
+ * and a command that connects at once got there first: its first connection
+ * was refused.
+ *
+ * The network namespace counts its TCP sockets in use, and a listening one
+ * counts from the moment it listens. The namespace is new and only the two
+ * relays make a socket in it before the command runs, one each, so two in
+ * use are the two relays listening. Not `/proc/net/tcp`, which names the
+ * ports: one read of it walks the host's whole connection table (5 ms on a
+ * machine with 256 GB).
+ *
+ * It gives up, and the command starts as it did before, when a relay has
+ * exited, when a file cannot be read, and after 0.3 s by `/proc/uptime`,
+ * which counts in hundredths (the `1` in front keeps a leading zero from
+ * being read as octal).
+ *
+ * INVARIANT: these lines start no program. They run before the seccomp
+ * filter is on, so anything found on `PATH` here would run without it. That
+ * is why they poll without a pause: `sleep` is a program in all three
+ * shells.
+ *
+ * No `!`: shell-quote would put a backslash before it that the shell keeps.
+ * No `%1`: dash resolves no job outside an interactive shell.
+ */
+const RELAYS_LISTEN = [
+  '_srt_since=',
+  'while [ -r /proc/net/sockstat ] && kill -0 "$_srt_http" "$_srt_socks" 2>/dev/null; do',
+  '  _srt_up=0',
+  '  for _srt_counts in /proc/net/sockstat /proc/net/sockstat6; do',
+  '    [ -r "$_srt_counts" ] || continue',
+  '    while read -r _srt_kind _srt_skip _srt_inuse _srt_skip; do',
+  '      case "$_srt_kind" in TCP: | TCP6:) _srt_up=$((_srt_up + _srt_inuse)); break ;; esac',
+  '    done < "$_srt_counts"',
+  '  done',
+  '  [ "$_srt_up" -lt 2 ] || break',
+  '  read -r _srt_now _srt_skip 2>/dev/null < /proc/uptime || break',
+  '  _srt_now=1${_srt_now%.*}${_srt_now#*.}',
+  '  [ "$((_srt_now - ${_srt_since:=$_srt_now}))" -lt 30 ] || break',
+  'done',
+  'unset _srt_since _srt_now _srt_up _srt_counts _srt_kind _srt_skip _srt_inuse _srt_http _srt_socks',
+]
+
+/**
  * Build the command that runs inside the sandbox.
  * Sets up HTTP proxy on port 3128 and SOCKS proxy on port 1080
  */
@@ -867,12 +1531,31 @@ function buildSandboxCommand(
   const shellPath = shell || 'bash'
   // Host filesystem is bind-mounted into the sandbox, so an explicit
   // socatPath resolves to the same binary inside bwrap.
+  const socat = quote([socatPath ?? 'socat'])
+  // socat's own backlog is 5. A connection that finds the queue full is
+  // dropped, and tried again after 1 s, then 2 s, 4 s and so on: of a package
+  // installer's burst, some wait for a minute. The kernel caps the number.
+  const listen = 'fork,reuseaddr,backlog=4096'
+  // Which family a plain TCP-LISTEN takes is socat's choice, and differs by
+  // version. One that takes IPv6 exits at once on a kernel that has none, and
+  // nothing listens; one that takes IPv4 refuses a client to which `localhost`
+  // is ::1 and that tries no second address. So the family is named: IPv6 with
+  // IPv4 mapped in, which serves both, and IPv4 alone where that fails.
+  const relay = (port: number, socketPath: string): string =>
+    `{ ${socat} TCP6-LISTEN:${port},ipv6only=0,${listen} UNIX-CONNECT:${quote([socketPath])} || ` +
+    `exec ${socat} TCP4-LISTEN:${port},${listen} UNIX-CONNECT:${quote([socketPath])}; } >/dev/null 2>&1 &`
   const socatCommands = [
-    linuxBridgeListener(socatPath ?? 'socat', 3128, httpSocketPath),
-    linuxBridgeListener(socatPath ?? 'socat', 1080, socksSocketPath),
-    // Save and re-exit with the script's status: under zsh a bare `exit` in
-    // an EXIT trap takes the kill's status, so failures reported 0.
+    relay(3128, httpSocketPath),
+    '_srt_http=$!',
+    relay(1080, socksSocketPath),
+    '_srt_socks=$!',
+    // The trap saves the status the script is exiting with and exits with
+    // it. A bare `exit` inside an EXIT trap is not portable: bash and dash
+    // keep the script's status, zsh takes the status of the trap's own last
+    // command (the kill), so under zsh a failing command reported 0. Single
+    // quotes, so $? and $rc are read when the trap runs, not when it is set.
     "trap 'rc=$?; kill %1 %2 2>/dev/null; exit $rc' EXIT",
+    ...RELAYS_LISTEN,
   ]
 
   // apply-seccomp runs after socat so socat can still create Unix sockets.
@@ -932,114 +1615,260 @@ function trustedLinuxBridgeScript(
 }
 
 /**
- * bwrap cannot create a file bind mount point over a destination that is
- * itself a symlink — `--ro-bind /dev/null <symlink>` fails with "Can't create
- * file at <path>" and the whole command refuses to start. File read-deny
- * binds therefore target the symlink's resolved target instead: reads
- * through the symlink resolve to that target inside the mount namespace, so
- * the denied content stays covered. This matters for credential dotfiles
- * (~/.netrc, ~/.npmrc, …) that are commonly symlinks into a dotfile
- * manager's directory. Directory denies (`--tmpfs`) are left on the original
- * path: bwrap accepts those, and rewriting them would break allowRead
- * carve-outs expressed against the symlink path (e.g. /bin on usr-merged
- * systems).
+ * The three classes an fs errno from a path lookup falls into, enumerated
+ * once because each leads somewhere different: ABSENCE, where the name
+ * resolves to no file and every consumer already treats the path as absent
+ * (isAbsenceErrno, in sandbox-utils.ts, where the glob walk classifies the
+ * same failures); TRANSIENT, a busy, unlucky or re-exporting host rather
+ * than a fact about the path, worth asking once more before the failure is
+ * taken for an answer; and SETTLED, a file that is there and cannot be
+ * looked at, and will not become readable while this wrap runs. Every code
+ * neither predicate names is settled, because nothing says it clears.
  */
-function isSymlink(p: string): boolean {
-  try {
-    return fs.lstatSync(p).isSymbolicLink()
-  } catch {
-    return false
-  }
-}
-
-function resolveSymlinkDenyDest(normalizedPath: string): string {
-  try {
-    if (fs.lstatSync(normalizedPath).isSymbolicLink()) {
-      return fs.realpathSync(normalizedPath)
-    }
-  } catch {
-    // Dangling symlink or vanished path — keep the original.
-  }
-  return normalizedPath
+function isTransientErrno(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code
+  return (
+    code === 'EIO' ||
+    code === 'ESTALE' ||
+    code === 'EMFILE' ||
+    code === 'ENFILE' ||
+    code === 'EAGAIN'
+  )
 }
 
 /**
- * Mount a tmpfs over a read-denied directory, then restore the allowRead
- * paths and the allowed write paths the tmpfs just wiped. Used by the
- * denyRead loop in generateFilesystemArgs and again when a late denyWrite
- * ro-bind re-exposes a read-denied directory and the tmpfs must be
- * re-applied on top.
+ * `attempt`, asked a second time when the first failure was transient and
+ * rethrown otherwise. Two caveats come with the second ask: a same-tick retry
+ * cannot clear descriptor exhaustion (EMFILE, ENFILE), so for those it is
+ * best effort. And on a soft-mounted network filesystem that is down, a
+ * transient-class errno arrives only after the mount's own timeout, so the
+ * retry can double that stall — a hard mount never returns at all, so the
+ * retry never runs there.
+ */
+function retryingTransient<T>(attempt: () => T): T {
+  try {
+    return attempt()
+  } catch (err) {
+    if (!isTransientErrno(err)) throw err
+  }
+  return attempt()
+}
+
+/** The top-level directories this wrap leaves to the kernel and to the
+ * caller's own remounts. A cover must never take one — --proc and --dev
+ * replace two of them after the pins are spliced in, and /sys is kernel
+ * state — and the '/' read-deny expansion must not hide one either. */
+const KERNEL_TOP_LEVEL_DIRS = ['/proc', '/dev', '/sys']
+
+/**
+ * A self-bind ("pin") for every directory between a seed (where a deny bind,
+ * file mask or read-deny tmpfs lands) and the allowed write root covering it,
+ * shallow-first, which makes each one a mountpoint the kernel refuses to
+ * rename or remove. A directory that is not there is skipped: bwrap cannot
+ * bind a missing source and there is nothing to rename. One that exists but
+ * cannot be inspected is still pinned, and if bwrap cannot bind it either the
+ * sandbox does not start, which is where the deny loop lands too.
  *
- * Order matters: bwrap applies binds in order, so the write re-binds are
- * emitted AFTER the allowRead re-binds. An allowRead path can be an
- * ancestor of an allowed-write path (e.g. allowRead: [~/src],
- * allowWrite: [~/src/repo]); emitting the ancestor's ro-bind last would
- * silently cover the descendant's rw bind and leave the write path —
- * often the cwd — read-only again.
+ * Pins are read-only and spliced in beneath every other mount, so that one
+ * landing on top of an allowed write root cannot make it read-only; a write
+ * root needs no pin of its own there, its allow bind already being a live
+ * mountpoint.
+ *
+ * A '/' write root defeats that: its own recursive `--bind / /` is one of the
+ * mounts above the pins and buries them, leaving those directories renamable.
+ * Under one the pins therefore go AFTER the allow binds and take every
+ * ancestor, the other allowed write roots included, stopping below the
+ * top-level directory D on the chain; a writable `--bind D D` — the cover —
+ * takes D itself and buries them again. Lookups enter the cover and never meet
+ * a pin, so no filesystem boundary lands inside D, while the kernel's rename
+ * and rmdir checks scan mounts by dentry and still find one. The only new
+ * boundary is at D. /proc, /dev and /sys are never covered, and a seed under
+ * one of them gets no pins.
+ */
+function ancestorPinArgs(
+  seeds: Iterable<string>,
+  writeRoots: {
+    rootIsWriteRoot: boolean
+    isWithinAllowedWrite: (dir: string) => boolean
+    isAllowedWriteRoot: (dir: string) => boolean
+  },
+): string[] {
+  const { rootIsWriteRoot } = writeRoots
+  const pinDirs = new Set<string>()
+  const coverDirs = new Set<string>()
+  // Verdicts are seed-independent: a visited ancestor's chain is done.
+  const visited = new Set<string>()
+  for (const seed of seeds) {
+    if (
+      rootIsWriteRoot &&
+      KERNEL_TOP_LEVEL_DIRS.some(dir => isAtOrUnder(seed, dir))
+    ) {
+      continue
+    }
+    for (
+      let dir = path.dirname(seed);
+      dir !== '/' && !visited.has(dir) && writeRoots.isWithinAllowedWrite(dir);
+      dir = path.dirname(dir)
+    ) {
+      visited.add(dir)
+      if (rootIsWriteRoot) {
+        if (path.dirname(dir) === '/') {
+          coverDirs.add(dir)
+          continue
+        }
+      } else if (writeRoots.isAllowedWriteRoot(dir)) {
+        continue
+      }
+      try {
+        fs.statSync(dir)
+      } catch (err) {
+        if (isAbsenceErrno(err)) continue
+      }
+      pinDirs.add(dir)
+    }
+  }
+  const covers = [...coverDirs]
+  if (covers.length > 0) {
+    logForDebugging(
+      `[Sandbox Linux] Covering the pinned ancestors under: ${covers.join(', ')}`,
+    )
+  }
+  return [
+    ...[...pinDirs]
+      .sort((a, b) => a.split('/').length - b.split('/').length)
+      .flatMap(dir => ['--ro-bind', dir, dir]),
+    ...covers.flatMap(dir => ['--bind', dir, dir]),
+  ]
+}
+
+/** A restore the tmpfs pass emitted: the mount's source and its destination
+ * in the sandbox. Both are needed later — the destination says where the
+ * path is visible, the source says which inode was vetted for it. */
+type RestoredMount = { source: string; dest: string }
+
+/**
+ * Mount a tmpfs over a read-denied directory, then restore the allowed write
+ * paths and allowRead paths the tmpfs just wiped. Returns the mounts it
+ * re-bound, writable and read-only, which is what a later pass re-emits when
+ * a denyWrite bind re-exposes this directory.
  */
 function pushReadDenyDirMounts(
   args: string[],
-  normalizedPath: string,
-  allowedWritePaths: string[],
-  readAllowPaths: string[],
-): void {
-  const denySep = normalizedPath === '/' ? '/' : normalizedPath + '/'
-  args.push('--tmpfs', normalizedPath)
+  unit: {
+    /** Where the tmpfs lands, and the destination bwrap is handed for it:
+     *  a read deny is mounted where its path resolves (readDenyMountOf's
+     *  landing in the caller), never on a symlink. */
+    landing: string
+    allowedWritePaths: readonly string[]
+    readAllowPaths: readonly string[]
+    /** Where a path resolves to, and whether that is a resolution at all:
+     * an unresolved answer is the spelling itself, which must never become a
+     * mount source (canonicalLocationOf in the caller). */
+    resolve: (p: string) => { canonical: string; resolved: boolean }
+    /** What the read section hides at or around a resolved target, other
+     * than this tmpfs and the denies above it (readDenialAround bound to
+     * this unit's landing in the caller). */
+    readDenialAround: (target: string) => string | undefined
+    /** Where a path's name lives (nameLocationOf in the caller). */
+    nameLocation: (p: string) => string
+  },
+): { restoredWrites: RestoredMount[]; restoredReads: RestoredMount[] } {
+  const { landing, allowedWritePaths, readAllowPaths } = unit
+  args.push('--tmpfs', landing)
+
+  // How to bind allowed path `p` back, if it is a carve-out of this unit:
+  // its name must live inside the denied directory, and so must what it
+  // resolves to. Parent directories may be symlinks (/lib/x is a carve-out
+  // of a tmpfs on /usr, where /lib is a link to /usr/lib). A path that is
+  // itself a symlink INTO the directory is not a carve-out: it names the
+  // link, which this tmpfs did not hide, and re-allows nothing the link
+  // points at, or a link planted at an allowed path (docs -> ~/.ssh) would
+  // cancel the deny of its target.
+  //
+  // The mount goes back at the NAME (the entry re-allows the name it is, and
+  // an entry whose last component is a symlink is ENOENT inside the sandbox
+  // if restored only at its target), from the RESOLVED source: that is the
+  // path both containment checks were made against, and naming it leaves
+  // bwrap nothing to re-resolve at mount time.
+  const restorePlacementOf = (p: string): RestoredMount | undefined => {
+    const dest = unit.nameLocation(p)
+    if (!isAtOrUnder(dest, landing)) return undefined
+    const { canonical: source, resolved } = unit.resolve(p)
+    if (!resolved) {
+      logForDebugging(
+        `[Sandbox Linux] Not restoring ${p} over denyRead tmpfs ${landing}: nothing there resolves (absent, dangling or unreadable), so the only source available is the name itself`,
+        { level: 'warn' },
+      )
+      return undefined
+    }
+    if (!isAtOrUnder(source, landing)) {
+      logForDebugging(
+        `[Sandbox Linux] Not restoring ${p} over denyRead tmpfs ${landing}: it resolves outside it, to ${source}`,
+        { level: 'warn' },
+      )
+      return undefined
+    }
+    // Restoring at the name from a DIFFERENT path is a second mount of the
+    // target's inode, which nothing landing on the target's own path covers,
+    // so such a restore is dropped whenever the read section hides anything
+    // at, inside or around that target: the deny wins, and the follow-up that
+    // gives the carve-out back has to bind the target at the target.
+    if (source !== dest) {
+      const denied = unit.readDenialAround(source)
+      if (denied !== undefined) {
+        logForDebugging(
+          `[Sandbox Linux] Not restoring ${p} over denyRead tmpfs ${landing}: it resolves to ${source}, and the read section denies or masks ${denied}`,
+          { level: 'warn' },
+        )
+        return undefined
+      }
+    }
+    return { source, dest }
+  }
+
+  // tmpfs wiped any earlier write binds under this path — restore them.
+  const restoredWrites: RestoredMount[] = []
+  for (const writePath of allowedWritePaths) {
+    const placement = restorePlacementOf(writePath)
+    if (placement === undefined) continue
+    args.push('--bind', placement.source, placement.dest)
+    restoredWrites.push(placement)
+    logForDebugging(
+      `[Sandbox Linux] Re-bound write path wiped by denyRead tmpfs: ${writePath}`,
+    )
+  }
 
   // Re-allow specific paths within the denied directory (allowRead overrides denyRead).
   // After mounting tmpfs over the denied dir, bind back the allowed subdirectories
   // so they are readable again.
+  const restoredReads: RestoredMount[] = []
   for (const allowPath of readAllowPaths) {
-    if (allowPath.startsWith(denySep) || allowPath === normalizedPath) {
-      if (!fs.existsSync(allowPath)) {
-        logForDebugging(
-          `[Sandbox Linux] Skipping non-existent read allow path: ${allowPath}`,
-        )
-        continue
-      }
-      // Skip only if a write path below will be re-bound AND covers
-      // allowPath. A write path that's an ancestor of the deny dir isn't
-      // re-bound (it wasn't wiped), so allowPath under it still needs
-      // its own ro-bind here.
-      if (
-        allowedWritePaths.some(
-          w =>
-            (w.startsWith(denySep) || w === normalizedPath) &&
-            (allowPath === w || allowPath.startsWith(w + '/')),
-        )
-      ) {
-        continue
-      }
-      // Bind the allowed path back over the tmpfs so it's readable
-      args.push('--ro-bind', allowPath, allowPath)
-      logForDebugging(
-        `[Sandbox Linux] Re-allowed read access within denied region: ${allowPath}`,
-      )
-    }
+    const placement = restorePlacementOf(allowPath)
+    if (placement === undefined) continue
+    // Skip only if a write path was re-bound just above AND covers
+    // allowPath. A write path that's an ancestor of the deny dir isn't
+    // re-bound (it wasn't wiped), so allowPath under it still needs
+    // its own ro-bind here.
+    if (restoredWrites.some(w => isAtOrUnder(placement.dest, w.dest))) continue
+    // Bind the allowed path back over the tmpfs so it's readable
+    args.push('--ro-bind', placement.source, placement.dest)
+    restoredReads.push(placement)
+    logForDebugging(
+      `[Sandbox Linux] Re-allowed read access within denied region: ${allowPath}`,
+    )
   }
-
-  // tmpfs wiped any earlier write binds under this path — restore them.
-  // Emitted after the allowRead re-binds so an rw bind always wins over a
-  // read-only re-bind of one of its ancestors (see doc comment).
-  for (const writePath of allowedWritePaths) {
-    if (writePath.startsWith(denySep) || writePath === normalizedPath) {
-      args.push('--bind', writePath, writePath)
-      logForDebugging(
-        `[Sandbox Linux] Re-bound write path wiped by denyRead tmpfs: ${writePath}`,
-      )
-    }
-  }
+  return { restoredWrites, restoredReads }
 }
 
 /**
  * Generate filesystem bind mount arguments for bwrap
  */
-async function generateFilesystemArgs(
+function generateFilesystemArgs(
   readConfig: FsReadRestrictionConfig | undefined,
   writeConfig: FsWriteRestrictionConfig | undefined,
   maskedFileBinds: Array<{ realPath: string; fakePath: string }> | undefined,
   maskedFileStoreDir: string | undefined,
-): Promise<string[]> {
+): string[] {
   const args: string[] = []
   // fs already imported
 
@@ -1049,21 +1878,345 @@ async function generateFilesystemArgs(
   // denyWrite binds are buffered and emitted after denyRead processing so that
   // a denyRead tmpfs over an ancestor directory doesn't wipe them out.
   const denyWriteArgs: string[] = []
-  // dest → the pre-resolution deny path it came from. denyWrite dests are
-  // canonicalized through symlinks but the denyRead tmpfs dirs and the write
-  // binds they are later compared against are not, so a dest reached via a
-  // symlink no longer matches them by string prefix. Both spellings name the
-  // same inode once bwrap resolves them, so the comparisons below test both.
+  // Directories that a deny entry re-binds read-only inside the sandbox
+  // (--ro-bind <dir> <dir>), keyed by resolved dest, with every raw
+  // (pre-resolution) spelling each was reached through. A non-existent deny
+  // path whose deepest existing ancestor lies within one of these is already
+  // uncreatable, and must not get a /dev/null stub: bwrap would have to
+  // creat() the mount point inside that read-only mount and abort ("Can't
+  // create file at <path>: Read-only file system"). An EXISTING deny path
+  // strictly beneath one is likewise already unwritable and its own
+  // --ro-bind <p> <p> is skipped as redundant. The spellings matter
+  // because the re-application passes record a deny bind's raw spelling
+  // beside its resolved dest, so the stub-skip guard tests a covering
+  // directory in its canonical form AND every recorded spelling.
+  const readOnlyDenyDirSpellings = new Map<string, Set<string>>()
+  // Resolved dests that at least one deny entry reaches through a symlink.
+  // Asked of the dest, not of the entry in hand: the deny loop deduplicates
+  // on the dest, so which spelling it sees is the caller's ordering.
+  const symlinkedDenySpellingDests = new Set<string>()
+  // dest → the pre-resolution deny path it came from. A bind at the resolved
+  // dest also re-exposes whatever the symlinked spelling leads to, so the
+  // re-application passes below compare a read deny's landing against both
+  // spellings. Landings and allowed write paths are canonical, so the extra
+  // spelling can only match more of them, never fewer.
   const denyWriteRawDests = new Map<string, string>()
+  // Placeholder dests where no mount point can be made (see mountPointFor).
+  // Planned like the others, so that their ancestors are pinned and counted
+  // alike, and left out at emission.
+  const unmakeableDenyDests = new Set<string>()
+  // The shared empty directory this call's placeholders bind from, resolved at
+  // most once per wrap: resolving again mid-wrap (the cached path having been
+  // tampered with in between) would leave the binds already emitted pointing
+  // at a directory this same call has just judged not ours.
+  let emptySource: string | undefined
+  // Where a mount given `p` lands: `p` fully resolved, every symlink on the
+  // way and not one hop. One resolution per path per wrap, so every predicate
+  // below sees the same answer, and none before the mandatory-deny scan's
+  // await: that scan can run arbitrarily long, and a realpath taken ahead of
+  // it would miss a symlink retargeted meanwhile.
+  const canonicalFormCache = new Map<string, string>()
+  // Paths whose canonical location could not be LOOKED AT — a settled errno,
+  // or a transient one that outlived the retry — so the recorded spelling
+  // stands in for it. That is a guess, and the
+  // stub-skip prediction below refuses to conclude anything from a guess made
+  // about its own inputs. Plain absence is not a guess: nothing is there to
+  // resolve, and every consumer already treats such a path as absent (a
+  // dangling symlink under '/' is ordinary, and counting it would keep every
+  // deny placeholder on the whole host).
+  const canonicalFormGuesses = new Set<string>()
+  // Paths canonicalForm answered with the spelling it was given because
+  // nothing could be resolved. A mount SOURCE must never be one of them:
+  // bwrap would resolve whatever sits at that name at mount time, after the
+  // containment checks ran against the name itself.
+  const canonicalFormUnresolved = new Set<string>()
+  const canonicalForm = (p: string): string => {
+    let canonical = canonicalFormCache.get(p)
+    if (canonical === undefined) {
+      try {
+        canonical = retryingTransient(() => realPathOf(p))
+      } catch (err) {
+        canonical = p // vanished or unresolvable: the recorded form stands
+        canonicalFormUnresolved.add(p)
+        if (!isAbsenceErrno(err)) {
+          canonicalFormGuesses.add(p)
+          logForDebugging(
+            `[Sandbox Linux] Where ${p} really is cannot be told, so what is mounted for it is mounted on this spelling, which bubblewrap may refuse: ${err}`,
+            { level: 'warn' },
+          )
+        }
+      }
+      canonicalFormCache.set(p, canonical)
+    }
+    return canonical
+  }
+  /** Where `p` resolves to, beside whether anything was resolved at all.
+   * Answered together because the answer is the spelling itself when nothing
+   * was, and a mount source must never be one of those. */
+  const canonicalLocationOf = (
+    p: string,
+  ): { canonical: string; resolved: boolean } => ({
+    canonical: canonicalForm(p),
+    resolved: !canonicalFormUnresolved.has(p),
+  })
+  /** `p` as recorded, plus its canonical location when that differs. */
+  const mountForms = (p: string): string[] => {
+    const canonical = canonicalForm(p)
+    return canonical === p ? [p] : [p, canonical]
+  }
+  // Where the name `p` lives: its parent directories resolved, its last
+  // component as written. This, not what `p` resolves to, decides which read
+  // deny an allowRead entry is an exception to: an entry that is a symlink
+  // names the link, and re-allows nothing the link points at.
+  const nameLocationOf = (p: string): string => nameLocation(p, canonicalForm)
+  // Whether a canonical path lies inside the write allowlist, and so
+  // whether it is stubbed and pinned at all: a path outside it is left
+  // read-only by the initial --ro-bind / /. allowedWritePaths entries are
+  // canonical (the allow loop drops a symlink-spelled one) and recorded with
+  // trailing slashes stripped.
+  //
+  // Containment is root-aware (isAtOrUnder) because '/' is a legal allowOnly
+  // entry that the allow loop binds writable: an `allowedPath + '/'` prefix
+  // test spells it '//' and matches nothing, so every deny no other allow
+  // entry covers would be judged outside the allowlist and silently lose its
+  // bind over a writable root. The ancestor pins are the one consumer that
+  // treats a '/' write root specially: see ancestorPinArgs.
+  const isWithinAnyAllowedWritePath = (candidatePath: string): boolean =>
+    allowedWritePaths.some(allowedPath =>
+      isAtOrUnder(candidatePath, allowedPath),
+    )
+  // Whether an existing deny path gets its own --ro-bind: it lies inside the
+  // write allowlist, or an allowed write path lies beneath it, whose --bind
+  // the deny's then covers. The deny pre-pass and the deny loop's --ro-bind
+  // gate MUST share it: the pre-pass is only sound if it records exactly the
+  // directories the loop re-binds read-only (a recorded directory that is
+  // never re-bound read-only would suppress stubs unsafely; a re-bound
+  // directory missing from the record only costs an abort).
+  const meetsAnyAllowedWritePath = (candidatePath: string): boolean =>
+    isWithinAnyAllowedWritePath(candidatePath) ||
+    allowedWritePaths.some(allowedPath =>
+      isStrictlyUnder(allowedPath, candidatePath),
+    )
+  const isAllowedWriteRoot = (candidatePath: string): boolean =>
+    allowedWritePaths.includes(candidatePath)
+  // Resolves symlinks, so computed on first use, which is after the
+  // mandatory-deny scan.
+  let readAllowPathsMemo: string[] | undefined
+  const readAllowPaths = (): string[] =>
+    (readAllowPathsMemo ??= (readConfig?.allowWithinDeny || []).map(p =>
+      normalizePathForSandbox(p, { literal: true }),
+    ))
+  let ownReadAllowPathsMemo: string[] | undefined
+  const ownReadAllowPaths = (): string[] =>
+    (ownReadAllowPathsMemo ??= (readConfig?.ownAllowWithinDeny ?? []).map(p =>
+      normalizePathForSandbox(p, { literal: true }),
+    ))
+  // The denyOnly entries that are credential denies, as they are spelled
+  // there, and what may be an exception to a read deny of either kind.
+  const credentialDenies = new Set(readConfig?.credentialDenyOnly)
+  const readExceptionsTo = (isCredential: boolean): string[] =>
+    isCredential ? ownReadAllowPaths() : readAllowPaths()
+  // What the read section mounts for one denyRead entry: a tmpfs (directory)
+  // or a /dev/null mask (anything else) on the entry itself; nothing when it
+  // is not there; and, when it cannot be inspected, a tmpfs on the deepest
+  // directory above it that can. That hides more than was asked, never less:
+  // a same-uid command can make a parent unsearchable (chmod 000) and undo it
+  // again from inside the next sandbox, so "unreadable now" is not "absent".
+  // This is the widest blast radius a transient failure has, hence the retry:
+  // one unlucky EIO turns a file deny into a stand-in over its whole
+  // directory, and every carve-out beneath that is then refused.
+  const readDenyTargetOf = (
+    entry: string,
+  ): { path: string; isDirectory: boolean; isStandIn: boolean } | undefined => {
+    for (let candidate = entry; ; candidate = path.dirname(candidate)) {
+      if (candidate === '/' && candidate !== entry) return undefined
+      try {
+        const stats = retryingTransient(() => fs.statSync(candidate))
+        return {
+          path: candidate,
+          isDirectory: stats.isDirectory(),
+          isStandIn: candidate !== entry,
+        }
+      } catch (err) {
+        if (isAbsenceErrno(err) || candidate === '/') return undefined
+      }
+    }
+  }
+  // Where that mount lands, which is where the entry really is: one mount
+  // then covers every spelling of that place; the real contents are hidden
+  // wherever they are reachable, even when the route that named them is
+  // itself inside an earlier tmpfs; and no mount is ever asked to land on a
+  // symlink, which bubblewrap refuses outright from 0.12 on ("Can't mount on
+  // symlink destination").
+  //
+  // '/' is never a landing. Only a symlink to the root resolves there (a '/'
+  // entry itself is expanded into the root's children), and a --tmpfs /
+  // would wipe every mount placed before it while the pivot promoted it,
+  // booting the command on an empty tree. The directory holding the link
+  // stands in for it, on the same rule as an entry that cannot be inspected,
+  // and `undefined` means nothing at all is mounted for this entry.
+  const readDenyMountOf = (
+    entry: string,
+  ):
+    | {
+        /** Where the mount goes. */
+        landing: string
+        /** As the entry resolved, before the landing rules below. */
+        named: string
+        isDirectory: boolean
+        /** The landing is not where the entry names: nothing beneath it can
+         *  be vouched for, so nothing is bound back over it. */
+        isStandIn: boolean
+      }
+    | undefined => {
+    const target = readDenyTargetOf(entry)
+    if (target === undefined) return undefined
+    const landing = canonicalForm(target.path)
+    if (landing !== '/') {
+      return {
+        landing,
+        named: target.path,
+        isDirectory: target.isDirectory,
+        isStandIn: target.isStandIn,
+      }
+    }
+    const holder = canonicalForm(path.dirname(target.path))
+    if (holder === '/') return undefined
+    return {
+      landing: holder,
+      named: target.path,
+      isDirectory: true,
+      isStandIn: true,
+    }
+  }
+  // The directories and files the read section denies, as configured. A '/'
+  // entry is expanded into the root's children, because --tmpfs / would wipe
+  // every prior mount (ro-bind /, write binds, deny binds). /proc and /dev are
+  // skipped (the caller remounts them after this function returns) and so is
+  // /sys (kernel interface; the host's is already read-only via ro-bind). A
+  // child an allowRead entry covers (its name is the child, or an ancestor
+  // of where the child lands) is skipped too: the deny is synthetic and the
+  // allow is the caller's, and a tmpfs at the child's canonical location
+  // (/bin lands at /usr/bin) would only be restored over again. An entry
+  // that is a symlink to the child covers nothing: its name lives elsewhere. /etc/ssh/ssh_config.d is
+  // always hidden when there is a read policy: ssh is strict about config
+  // file ownership and permissions, which can look wrong inside the sandbox
+  // ("Bad owner or permissions" under OrbStack). Throws if '/' cannot be
+  // listed, a transient failure having been retried once. Computed on first
+  // use, like readAllowPaths.
+  let readDenyEntriesMemo: string[] | undefined
+  const readDenyEntries = (): string[] => {
+    if (readDenyEntriesMemo !== undefined) return readDenyEntriesMemo
+    if (!readConfig) return []
+    const entries: string[] = []
+    for (const p of readConfig.denyOnly || []) {
+      if (normalizePathForSandbox(p, { literal: true }) !== '/') {
+        entries.push(p)
+        continue
+      }
+      // The only call here that throws, and the list is memoised on success
+      // alone, so the retry belongs to it rather than to one of its callers:
+      // the stub-skip derivation catches a throw and gives up on the
+      // prediction, and the denyRead loop below does not catch one at all.
+      const children = retryingTransient(() => fs.readdirSync('/'))
+      const isCredential = credentialDenies.has(p)
+      for (const child of children) {
+        if (KERNEL_TOP_LEVEL_DIRS.includes(`/${child}`)) continue
+        const childLocation = canonicalForm('/' + child)
+        const covered = readExceptionsTo(isCredential).some(allowPath =>
+          isAtOrUnder(childLocation, nameLocationOf(allowPath)),
+        )
+        if (covered) {
+          logForDebugging(
+            `[Sandbox Linux] Root deny expansion skips /${child}: covered by allowRead`,
+          )
+          continue
+        }
+        entries.push('/' + child)
+        if (isCredential) credentialDenies.add('/' + child)
+      }
+    }
+    if (fs.existsSync('/etc/ssh/ssh_config.d')) {
+      entries.push('/etc/ssh/ssh_config.d')
+    }
+    readDenyEntriesMemo = entries
+    return entries
+  }
+  // Shallow-first by canonical depth, so a tmpfs over a directory lands
+  // before the tmpfs or /dev/null mask on anything inside it however either
+  // was spelled. That order is what lets a unit restore its write and
+  // allowRead paths unconditionally: nothing emitted so far can lie inside
+  // one. Sorted by spelling, a symlink-spelled entry could mount first inside
+  // a directory listed after it, whose restores would then bury it.
+  const canonicalDepth = (p: string): number =>
+    canonicalForm(p).split('/').length
+  type ReadDenyPlanEntry = {
+    normalizedPath: string
+    mount: ReturnType<typeof readDenyMountOf>
+    liftedFile: boolean
+    isCredential: boolean
+  }
+  // What every denyRead entry mounts and where: ONE walk, whose answers the
+  // deny loop, the locations the carve-out gate below reads, and the
+  // stub-skip prediction all take, so none of them can disagree about where
+  // a deny lands. `mount` is undefined where nothing is mounted at all;
+  // `liftedFile` marks a file deny an allowRead entry naming that very file
+  // cancels — the entry mounts nothing in that case either. Lazy and
+  // memoised like readDenyEntries(): it resolves symlinks, so it must not run
+  // before the mandatory-deny scan's await.
+  let readDenyPlanMemo: ReadDenyPlanEntry[] | undefined
+  const readDenyPlan = (): ReadDenyPlanEntry[] =>
+    (readDenyPlanMemo ??= readDenyEntries()
+      .map(p => ({
+        normalizedPath: normalizePathForSandbox(p, { literal: true }),
+        isCredential: credentialDenies.has(p),
+      }))
+      .sort(
+        (a, b) =>
+          canonicalDepth(a.normalizedPath) - canonicalDepth(b.normalizedPath),
+      )
+      .map(({ normalizedPath, isCredential }) => {
+        const mount = readDenyMountOf(normalizedPath)
+        return {
+          normalizedPath,
+          mount,
+          isCredential,
+          liftedFile:
+            mount !== undefined &&
+            !mount.isDirectory &&
+            readExceptionsTo(isCredential).some(
+              allowPath => nameLocationOf(allowPath) === mount.landing,
+            ),
+        }
+      }))
+  // Where the ancestor pins are spliced in once every mount is known:
+  // beneath the allow binds, or after them under a '/' write root that would
+  // otherwise bury them (see ancestorPinArgs).
+  let ancestorPinInsertAt: number
 
   // Determine initial root mount based on write restrictions
   if (writeConfig) {
     // Write restrictions: Start with read-only root, then allow writes to specific paths
     args.push('--ro-bind', '/', '/')
+    const beneathAllowBinds = args.length
 
     // Allow writes to specific paths
     for (const pathPattern of writeConfig.allowOnly || []) {
-      const normalizedPath = normalizePathForSandbox(pathPattern)
+      // Every path here is a name, and normalizePathForSandbox strips a
+      // name's trailing slash; the strip below stays as a guard. Allow paths
+      // are recorded slash-free because every
+      // downstream comparison — the deny loop's within-allowlist gate,
+      // findSymlinkInPath's mask scoping, the emission filter's re-expose
+      // check, the denyRead re-bind and its allowRead skip, and the stub-skip
+      // vetoes — matches by `allowedPath + '/'` prefix, which '<dir>//'
+      // silently defeats. bwrap binds 'dir' and 'dir/' identically, so
+      // normalizing the recorded spelling fixes every consumer at once
+      // instead of per-predicate. ('/' itself is kept; the empty spelling an
+      // empty $HOME expands '~' to is NOT the root, and falls out at the
+      // existence check below.)
+      const normalized = normalizePathForSandbox(pathPattern, { literal: true })
+      const normalizedPath =
+        normalized === '' ? '' : normalized.replace(/\/+$/, '') || '/'
 
       logForDebugging(
         `[Sandbox Linux] Processing write path: ${pathPattern} -> ${normalizedPath}`,
@@ -1086,7 +2239,7 @@ async function generateFilesystemArgs(
       // bwrap follows symlinks, so --bind on a symlink makes the target writable
       // This could unexpectedly expose paths the user didn't intend to allow
       try {
-        const resolvedPath = fs.realpathSync(normalizedPath)
+        const resolvedPath = realPathOf(normalizedPath)
         // Trim trailing slashes before comparing: realpathSync never returns
         // a trailing slash, but normalizedPath may have one, which would cause
         // a false mismatch and incorrectly treat the path as a symlink.
@@ -1111,15 +2264,416 @@ async function generateFilesystemArgs(
       args.push('--bind', normalizedPath, normalizedPath)
       allowedWritePaths.push(normalizedPath)
     }
+    ancestorPinInsertAt = isAllowedWriteRoot('/')
+      ? args.length
+      : beneathAllowBinds
 
+    // Inputs for the covering-directory vetoes, computed at most once and
+    // only when a deny path (absent or existing) lies strictly beneath a
+    // recorded read-only deny dir — commands with no such covering directory
+    // skip the extra stat/realpath/readdir syscalls entirely. Lazy
+    // evaluation also means the derivation runs from inside the deny loop,
+    // AFTER the (unbounded) mandatory-deny ripgrep await below, keeping the
+    // snapshot as close as possible to the denyRead loop that later acts on
+    // the real filesystem.
+    type StubSkipVetoInputs =
+      | {
+          /** The derivation held; the arrays below describe this wrap. */
+          usable: true
+          /**
+           * allowWrite paths in their recorded and realpath-canonical
+           * spellings (mountForms). The canonical form is not reused from
+           * the allow loop's earlier resolution, deliberately: canonicalForm
+           * resolves after the (unbounded) mandatory-deny scan, so it sees
+           * an allow path whose symlink target changed during that window —
+           * the fail-closed direction, since a link now pointing into a
+           * covering deny dir must veto the skip. The guard's veto compares
+           * deny dests (always canonical) against allow paths, so it keeps
+           * both domains.
+           */
+          allowedWritePathsBothForms: string[]
+          /**
+           * Where the denyRead loop below would mount a tmpfs, read off the
+           * same readDenyPlan() walk that loop takes its own answers from,
+           * keeping only the entries that are directories (the loop skips
+           * the ones that mount nothing and gives a file entry a read-only
+           * /dev/null mask instead), in raw and canonical spellings. It
+           * over-predicts: the loop also
+           * skips an entry whose landing an earlier tmpfs already hides.
+           * That direction is the safe one, since every veto below turns a
+           * predicted tmpfs into a KEPT placeholder. A read-denied tmpfs at
+           * or under a covering deny dir is the TRIGGER for the
+           * post-denyWrite re-application, and a deny bind whose dest sits
+           * under one can be dropped by the emission filter — both facts
+           * feed the guard.
+           */
+          prospectiveReadDenyTmpfsDirsBothForms: string[]
+        }
+      | {
+          /**
+           * The derivation threw, or needed a canonical location it could not
+           * look at. A failure must not read as "no read-deny tmpfs", so
+           * every covering directory is vetoed instead.
+           */
+          usable: false
+        }
+    let stubSkipVetoInputs: StubSkipVetoInputs | undefined
+    const getStubSkipVetoInputs = (): StubSkipVetoInputs => {
+      if (stubSkipVetoInputs !== undefined) {
+        return stubSkipVetoInputs
+      }
+      const unusable = (cause: string): StubSkipVetoInputs => {
+        logForDebugging(
+          `[Sandbox Linux] Read-deny prediction unusable (${cause}); keeping every deny placeholder, which refuses to start wherever a covering deny directory is read-only: bubblewrap cannot create a placeholder's mount point there`,
+          { level: 'warn' },
+        )
+        return { usable: false }
+      }
+      // Single-shot: readDenyEntries() owns the retry for the one thing that
+      // throws here, its listing of '/'. A guess would survive a retry
+      // anyway, being a settled verdict about a path that cannot be looked at.
+      try {
+        const allowedWritePathsBothForms = allowedWritePaths.flatMap(mountForms)
+        const prospectiveReadDenyTmpfsDirsBothForms = readDenyPlan().flatMap(
+          ({ mount }) => {
+            if (!mount?.isDirectory) return []
+            // The tmpfs hides its landing, and the spelling the entry
+            // resolved to when that differs. '/' is never a landing, and
+            // must not enter the prediction as a spelling either (a link
+            // to the root resolves there, and its holder is the landing):
+            // every covering directory lies under '/', so predicting a
+            // tmpfs there would veto every skip on the whole host.
+            return [
+              ...new Set([...mountForms(mount.named), mount.landing]),
+            ].filter(form => form !== '/')
+          },
+        )
+        // Every canonicalForm call site runs inside this derivation or after
+        // the deny loop that triggers it, so a guess recorded by now was made
+        // about the derivation's own inputs. A future caller that resolves
+        // earlier can only add guesses here, which vetoes more skips, never
+        // fewer.
+        stubSkipVetoInputs =
+          canonicalFormGuesses.size > 0
+            ? unusable(
+                `no canonical location for ${[...canonicalFormGuesses].join(', ')}`,
+              )
+            : {
+                usable: true,
+                allowedWritePathsBothForms,
+                prospectiveReadDenyTmpfsDirsBothForms,
+              }
+      } catch (err) {
+        stubSkipVetoInputs = unusable(`deriving it threw: ${err}`)
+      }
+      return stubSkipVetoInputs
+    }
     const denyPaths = writeConfig.denyWithinAllow || []
 
     // Duplicate deny entries must be collapsed: a duplicate
     // --ro-bind /dev/null <dest> hits a char device on the second pass and
     // bwrap's ensure_file() falls through to creat() on a read-only mount.
     const seenDenyWrite = new Set<string>()
+    // Every directory a deny path lies beneath, there or not.
+    const denyPathAncestors = new Set<string>()
+    // PRE-PASS (order-independent): record the directories the loop below
+    // re-binds read-only, BEFORE any stub decision, so the read-only
+    // conclusion does not depend on where an enclosing directory appears in
+    // the caller's denyWrite ordering. It applies the loop's own resolution,
+    // the same symlink re-check, and the same meetsAnyAllowedWritePath
+    // gate as the --ro-bind emission, and it records every raw spelling each
+    // directory is reached through. A recorded directory is EVIDENCE for
+    // skipping a stub only if it also passes the guard's vetoes below (no
+    // read-deny tmpfs contains it in any spelling; no allowed write path is
+    // both beneath it and under such a tmpfs), which exclude every way its
+    // subtree could be writable in the sandbox. Keep the two passes in lockstep: a
+    // directory recorded here is either re-bound read-only by the loop or
+    // skipped because a recorded directory above it survived the vetoes and
+    // is bound in its place, so every record still stands for a bind that
+    // lands — unless a symlink appears in its path between the two passes,
+    // where the loop masks that component and emits no bind for the
+    // directory (the re-check below); an emitted one missing from the record
+    // only costs a spurious abort.
     for (const pathPattern of denyPaths) {
-      const rawPath = normalizePathForSandbox(pathPattern)
+      const rawPath = normalizePathForSandbox(pathPattern, { literal: true })
+      if (rawPath.startsWith('/dev/')) {
+        continue
+      }
+      const resolvedPath = resolveSymlinkedDenyPath(rawPath, denyPaths)
+      if (resolvedPath === null || resolvedPath.startsWith('/dev/')) {
+        continue
+      }
+      for (const above of properAncestors(resolvedPath)) {
+        denyPathAncestors.add(above)
+      }
+      // Same defense-in-depth re-check as the loop: there the --ro-bind is
+      // replaced by a symlink mask, so such a directory must not be recorded
+      // as re-bound here.
+      if (findSymlinkInPath(resolvedPath, allowedWritePaths)) {
+        continue
+      }
+      if (resolvedPath !== rawPath) {
+        symlinkedDenySpellingDests.add(resolvedPath)
+      }
+      let isDirectory = false
+      try {
+        isDirectory = fs.statSync(resolvedPath).isDirectory()
+      } catch {
+        continue // absent (or vanished): not a read-only re-bound directory
+      }
+      if (!isDirectory) {
+        continue
+      }
+      if (meetsAnyAllowedWritePath(resolvedPath)) {
+        // Keep every spelling this dest is reached through (the
+        // re-application passes record the first-seen raw spelling beside
+        // the dest, which this pass cannot assume): the guard below treats
+        // the directory as unsafe if a read-deny tmpfs contains ANY of them.
+        let spellings = readOnlyDenyDirSpellings.get(resolvedPath)
+        if (spellings === undefined) {
+          spellings = new Set()
+          readOnlyDenyDirSpellings.set(resolvedPath, spellings)
+        }
+        spellings.add(rawPath)
+      }
+    }
+    // Per-covering-dir veto verdict, computed once per recorded directory
+    // (the inputs never change during the deny loop) instead of per absent
+    // deny entry.
+    // INVARIANT: a stub, or an existing deny path's own bind, is skipped
+    // only under a recorded covering deny directory that was judged against
+    // a prediction that could be derived, that no read-deny tmpfs contains
+    // (it, or any spelling it was reached through), and beneath which no
+    // allowed write path sits that a read-deny tmpfs also covers. '/' is the
+    // exception: it contains every allowed write path, so
+    // coveredBySafeReadOnlyDenyDir judges a vetoed '/' against the candidate
+    // instead — see the branch there.
+    // The skip rests on the emission order: nothing host-backed and writable
+    // lands after the buffered read-only binds, so a covering bind is the
+    // last word on its subtree unless a tmpfs above it drops that bind at
+    // emission. Where a veto could apply, keep the stub: the pre-existing
+    // abort is preferable to a silently creatable deny path.
+    const coveringDirUnsafeVerdicts = new Map<string, boolean>()
+    const coveringDirIsUnsafe = (denyDir: string): boolean => {
+      const cached = coveringDirUnsafeVerdicts.get(denyDir)
+      if (cached !== undefined) {
+        return cached
+      }
+      const vetoInputs = getStubSkipVetoInputs()
+      const unsafe =
+        // (0) the prediction of what the denyRead loop will mount is
+        //     unusable, so no veto below can be trusted to fire. Veto
+        //     everything rather than nothing: a prediction that failed is no
+        //     evidence that this directory is reliably read-only.
+        !vetoInputs.usable ||
+        // (i) an allowed write path both strictly beneath the dir and at or
+        //     under a prospective read-deny tmpfs. Re-applying that tmpfs
+        //     after the dir's read-only bind is the one pass that mounts
+        //     anything inside such a path at all, and it restores read-only,
+        //     so this names no live re-opening route today and no
+        //     configuration is known that needs it. It is the only veto that
+        //     speaks about a writable path under the dir: should a pass after
+        //     the deny binds ever restore one writable again, the skip fails
+        //     closed here.
+        vetoInputs.allowedWritePathsBothForms.some(
+          writePath =>
+            isStrictlyUnder(writePath, denyDir) &&
+            vetoInputs.prospectiveReadDenyTmpfsDirsBothForms.some(tmpfsDir =>
+              isAtOrUnder(writePath, tmpfsDir),
+            ),
+        ) ||
+        // (ii) a read-deny tmpfs CONTAINING the dir: its own --ro-bind is
+        //     dropped as hidden-by-the-tmpfs at emission, and a tmpfs above
+        //     it restores allowed paths around it — either way the dir's own
+        //     bind is not the last word on that subtree. A tmpfs containing
+        //     only a raw spelling it was reached through counts too; that
+        //     over-predicts, which only keeps a stub.
+        vetoInputs.prospectiveReadDenyTmpfsDirsBothForms.some(tmpfsDir =>
+          [denyDir, ...(readOnlyDenyDirSpellings.get(denyDir) ?? [])].some(
+            spelling => isAtOrUnder(spelling, tmpfsDir),
+          ),
+        )
+      coveringDirUnsafeVerdicts.set(denyDir, unsafe)
+      return unsafe
+    }
+    // Materialized once: the pre-pass above fully populates the map and the
+    // deny loop never mutates it.
+    const readOnlyDenyDirs = [...readOnlyDenyDirSpellings.keys()]
+    // The allowed write paths with no recorded directory above them.
+    // INVARIANT: one strictly beneath a recorded directory is never writable,
+    // whatever the vetoes say of that directory's own bind. Emitted, that bind
+    // (or the one above that it is skipped for) covers the path; dropped as
+    // hidden by a read-deny tmpfs, that tmpfs has wiped the path's allow bind,
+    // and the emission filter puts a read-only bind on every write path a unit
+    // restored beneath the dropped dest. No writable mount follows either.
+    const uncoveredWritePaths = allowedWritePaths.filter(
+      allowedPath =>
+        !readOnlyDenyDirs.some(denyDir =>
+          isStrictlyUnder(allowedPath, denyDir),
+        ),
+    )
+    // Is `candidate` already unwritable in the sandbox: strictly under a
+    // recorded read-only deny directory that survives every
+    // coveringDirIsUnsafe veto? Strictly, because a deny equal to a recorded
+    // directory IS that covering bind and must be emitted (an absent path
+    // never equals one). Stops at the first vetoed covering directory.
+    const coveredBySafeReadOnlyDenyDir = (candidate: string): boolean => {
+      let covered = false
+      for (const denyDir of readOnlyDenyDirs) {
+        if (!isStrictlyUnder(candidate, denyDir)) continue
+        if (coveringDirIsUnsafe(denyDir)) {
+          if (denyDir === '/') {
+            // A vetoed '/' does not disqualify an inner recorded directory:
+            // everything lies beneath it, so it would veto every skip and
+            // stub each absent mandatory-deny path of a write-denied cwd
+            // after that cwd's own bind — the startup abort. Its descendants
+            // are decided by their own recorded directories.
+            //
+            // It does still COVER a candidate outside every predicted
+            // read-deny tmpfs. Its own --ro-bind / / holds the whole tree
+            // read-only from where it is emitted, burying the allow loop's
+            // binds, and the only writable surface after it is a re-applied
+            // tmpfs itself: the re-application passes no allowed write
+            // paths, so everything it restores comes back read-only. An
+            // allowed write path beneath the root is therefore not a vector
+            // here, and vetoing on one only brings the abort back for
+            // `allowOnly: ['/', <dir>]`. An underivable prediction proves
+            // nothing and keeps the stub. Without this branch, `allowOnly:
+            // ['/']` with `denyWithinAllow: ['/']` stubs each absent cwd
+            // dotfile on the read-only root it just mounted — the startup
+            // abort — whenever anything vetoes '/', which an unusable
+            // prediction or an allowed write path under a read-deny tmpfs
+            // does. The branch is strictly stricter than covering on the
+            // root's own bind, and it is what decides those two cases.
+            const vetoInputs = getStubSkipVetoInputs()
+            if (
+              vetoInputs.usable &&
+              !vetoInputs.prospectiveReadDenyTmpfsDirsBothForms.some(tmpfsDir =>
+                isAtOrUnder(candidate, tmpfsDir),
+              )
+            ) {
+              covered = true
+            }
+            continue
+          }
+          return false
+        }
+        covered = true
+      }
+      return covered
+    }
+    // The placeholder dests decided so far.
+    const decidedMountPoints = new Set<string>()
+    const decidedMountPointOver = (p: string): string | undefined =>
+      [p, ...properAncestors(p)].find(at => decidedMountPoints.has(at))
+    type Placeholder = { dest: string; kind: MountPointKind }
+    /**
+     * The placeholder an absent deny path adds to the plan: where, which is
+     * its first missing component or the file above it, and on what kind of
+     * mount point. Undefined where the path adds nothing.
+     *
+     * INVARIANT: a placeholder is left out only where the sandboxed command
+     * cannot create the path either; each branch says why it cannot. On any
+     * doubt the placeholder stays: at worst bubblewrap cannot make its mount
+     * point and nothing starts, which loses no deny.
+     */
+    const mountPointFor = (absentPath: string): Placeholder | undefined => {
+      const none = (why: string): undefined => {
+        logForDebugging(
+          `[Sandbox Linux] No placeholder for non-existent deny path ${absentPath}: ${why}`,
+        )
+        return undefined
+      }
+      // One mount point per destination. Deny paths are deduplicated on the
+      // deny path, but a placeholder lands on the first MISSING component, so
+      // two denies can share one: denyWrite '<cwd>/.claude' together with the
+      // mandatory '<cwd>/.claude/commands', in a project with no `.claude/`.
+      // Asked of the record, not of the host, where the component may be
+      // there by now (see makeableMountPoint).
+      const decided = decidedMountPointOver(absentPath)
+      if (decided !== undefined) return none(`decided with ${decided}`)
+
+      // Read-only in the sandbox, where bwrap could not creat() a mount point
+      // either. No allowed write path holds it, which leaves it to the initial
+      // --ro-bind / /, or only covered ones do (see uncoveredWritePaths); or a
+      // recorded deny directory covers it and survives the
+      // coveringDirIsUnsafe vetoes (see the INVARIANT at its definition). The
+      // pre-pass has recorded every such directory, wherever it appears in
+      // denyPaths; recorded directories exist, so one that covers the path is
+      // at or above its deepest existing ancestor.
+      if (
+        !uncoveredWritePaths.some(allowedPath =>
+          isAtOrUnder(absentPath, allowedPath),
+        ) ||
+        coveredBySafeReadOnlyDenyDir(absentPath)
+      ) {
+        return none('it is read-only there')
+      }
+      // Nothing can be created under a file (a git worktree's .git is one),
+      // for as long as the file is there. So it is kept there, where the
+      // command may write the directory that holds it. Where it may write the
+      // file alone, that stays where it is and writable. It is not tracked
+      // for removal: it is the caller's own, or another sandbox's mount point.
+      // Asked of what lies above the path, not of the path: another sandbox's
+      // bubblewrap may have made a mount point at it since it was found
+      // absent, and a file there is no reason to leave it unbound.
+      const file = fileOnTheWay(path.dirname(absentPath))
+      if (file !== undefined) {
+        if (seenDenyWrite.has(file)) return none(`${file} is denied itself`)
+        if (
+          !uncoveredWritePaths.some(allowedPath =>
+            isAtOrUnder(path.dirname(file), allowedPath),
+          )
+        ) {
+          return none(`${file} is a file, in a directory that is read-only`)
+        }
+        seenDenyWrite.add(file)
+        decidedMountPoints.add(file)
+        return { dest: file, kind: MountPointKind.Held }
+      }
+
+      // A component with a deny path beneath it is covered by an empty
+      // read-only directory, which blocks creating it and everything below it
+      // exactly as /dev/null does and stays traversable; as a file it breaks
+      // tools that expect a directory there. Whatever the order of denyPaths.
+      const dest = findFirstNonExistentComponent(absentPath)
+      decidedMountPoints.add(dest)
+      const kind = makeableMountPoint(
+        dest,
+        denyPathAncestors.has(dest)
+          ? MountPointKind.Directory
+          : MountPointKind.File,
+      )
+      if (kind === MountPointKind.Unmakeable) {
+        // The directories above it are pinned all the same: a command that
+        // may write one of THEM could otherwise move the refusing one aside.
+        unmakeableDenyDests.add(dest)
+      } else {
+        // INVARIANT: only a path found absent here is tracked, for
+        // cleanupBwrapMountPoints() to remove. An existing file that looks
+        // like a mount point may be the caller's own, or that of another
+        // process's sandbox still running, whose deny goes with it.
+        bwrapMountPoints.add(dest)
+        registerExitCleanupHandler()
+      }
+      return { dest, kind }
+    }
+    /** What goes on it. The empty directory is made when first asked for. */
+    const mountSourceFor = ({ dest, kind }: Placeholder): string => {
+      switch (kind) {
+        case MountPointKind.Held:
+          return dest
+        case MountPointKind.Directory:
+          return (emptySource ??= ensureEmptyMountSourceDir())
+        case MountPointKind.File:
+          return '/dev/null'
+        case MountPointKind.Unmakeable:
+          // Never mounted: unmakeableDenyDests keeps it out of what is emitted.
+          return '/dev/null'
+      }
+    }
+    for (const pathPattern of denyPaths) {
+      const rawPath = normalizePathForSandbox(pathPattern, { literal: true })
 
       // Skip /dev/* paths since --dev /dev already handles them
       if (rawPath.startsWith('/dev/')) {
@@ -1194,81 +2748,59 @@ async function generateFilesystemArgs(
       // Handle non-existent paths by mounting /dev/null to block creation.
       // Without this, a sandboxed process could mkdir+write a denied path that
       // doesn't exist yet, bypassing the deny rule entirely.
-      //
-      // bwrap creates empty files on the host as mount points for these binds.
-      // We track them in bwrapMountPoints so cleanupBwrapMountPoints() can
-      // remove them after the command exits.
-      if (!fs.existsSync(normalizedPath)) {
-        // Fix 1 (worktree): If any existing component in the deny path is a
-        // file (not a directory), skip the deny entirely. You can't mkdir
-        // under a file, so the deny path can never be created. This handles
-        // git worktrees where .git is a file.
-        if (hasFileAncestor(normalizedPath)) {
+      if (
+        decidedMountPointOver(normalizedPath) !== undefined ||
+        !fs.existsSync(normalizedPath)
+      ) {
+        const placeholder = mountPointFor(normalizedPath)
+        if (placeholder !== undefined) {
+          const { dest, kind } = placeholder
+          const source = mountSourceFor(placeholder)
+          denyWriteArgs.push('--ro-bind', source, dest)
+          // The first of the denies that share the destination. The record is
+          // purely additive: it only gives the tmpfs and mask comparisons
+          // below a second spelling to test, and `dest` itself is always
+          // tested.
+          denyWriteRawDests.set(dest, rawPath)
           logForDebugging(
-            `[Sandbox Linux] Skipping deny path with file ancestor (cannot create paths under a file): ${normalizedPath}`,
-          )
-          continue
-        }
-
-        // Find the deepest existing ancestor directory
-        let ancestorPath = path.dirname(normalizedPath)
-        while (ancestorPath !== '/' && !fs.existsSync(ancestorPath)) {
-          ancestorPath = path.dirname(ancestorPath)
-        }
-
-        // Only protect if the existing ancestor is within an allowed write path.
-        // If not, the path is already read-only from --ro-bind / /.
-        const ancestorIsWithinAllowedPath = allowedWritePaths.some(
-          allowedPath =>
-            ancestorPath.startsWith(allowedPath + '/') ||
-            ancestorPath === allowedPath ||
-            normalizedPath.startsWith(allowedPath + '/'),
-        )
-
-        if (ancestorIsWithinAllowedPath) {
-          const firstNonExistent = findFirstNonExistentComponent(normalizedPath)
-
-          // Fix 2: If firstNonExistent is an intermediate component (not the
-          // leaf deny path itself), mount a read-only empty directory instead
-          // of /dev/null. This prevents the component from appearing as a file
-          // which breaks tools that expect to traverse it as a directory.
-          if (firstNonExistent !== normalizedPath) {
-            const emptyDir = fs.mkdtempSync(
-              path.join(tmpdir(), 'claude-empty-'),
-            )
-            denyWriteArgs.push('--ro-bind', emptyDir, firstNonExistent)
-            denyWriteRawDests.set(firstNonExistent, rawPath)
-            bwrapMountPoints.add(firstNonExistent)
-            registerExitCleanupHandler()
-            logForDebugging(
-              `[Sandbox Linux] Mounted empty dir at ${firstNonExistent} to block creation of ${normalizedPath}`,
-            )
-          } else {
-            denyWriteArgs.push('--ro-bind', '/dev/null', firstNonExistent)
-            denyWriteRawDests.set(firstNonExistent, rawPath)
-            bwrapMountPoints.add(firstNonExistent)
-            registerExitCleanupHandler()
-            logForDebugging(
-              `[Sandbox Linux] Mounted /dev/null at ${firstNonExistent} to block creation of ${normalizedPath}`,
-            )
-          }
-        } else {
-          logForDebugging(
-            `[Sandbox Linux] Skipping non-existent deny path not within allowed paths: ${normalizedPath}`,
+            kind === MountPointKind.Unmakeable
+              ? `[Sandbox Linux] No mount point at ${dest}, which neither bubblewrap nor the command can create, for ${normalizedPath}`
+              : `[Sandbox Linux] Mounted ${source} at ${dest} to block creation of ${normalizedPath}`,
           )
         }
         continue
       }
 
-      // Only add deny binding if this path is within an allowed write path
-      // Otherwise it's already read-only from the initial --ro-bind / /
-      const isWithinAllowedPath = allowedWritePaths.some(
-        allowedPath =>
-          normalizedPath.startsWith(allowedPath + '/') ||
-          normalizedPath === allowedPath,
-      )
-
-      if (isWithinAllowedPath) {
+      // Only add deny binding if this path is within an allowed write path or
+      // holds one. Otherwise all of it is already read-only from the initial
+      // --ro-bind / /
+      if (meetsAnyAllowedWritePath(normalizedPath)) {
+        // Already unwritable under a read-only denied directory (the
+        // existing-path twin of the stub skip above). Veto (ii) keeps the
+        // covering bind through the emission filter; a dest ANY deny entry
+        // reaches through a symlink keeps its own bind, so that the plan does
+        // not depend on which spelling of it the loop sees first.
+        if (
+          !symlinkedDenySpellingDests.has(normalizedPath) &&
+          coveredBySafeReadOnlyDenyDir(normalizedPath)
+        ) {
+          logForDebugging(
+            `[Sandbox Linux] Skipping deny path already under read-only denied directory: ${normalizedPath}`,
+          )
+          continue
+        }
+        // A deny's read-only bind is emitted after every allow bind, so an
+        // allowed write path beneath it comes back read-only instead of
+        // stopping the sandbox from starting. Say so: the config asked for
+        // both and only the deny takes effect.
+        for (const buried of allowedWritePaths) {
+          if (isStrictlyUnder(buried, normalizedPath)) {
+            logForDebugging(
+              `[Sandbox Linux] Write deny ${normalizedPath} covers allowed write path ${buried}; ${buried} will be read-only`,
+              { level: 'warn' },
+            )
+          }
+        }
         denyWriteArgs.push('--ro-bind', normalizedPath, normalizedPath)
         denyWriteRawDests.set(normalizedPath, rawPath)
       } else {
@@ -1280,156 +2812,254 @@ async function generateFilesystemArgs(
   } else {
     // No write restrictions: Allow all writes
     args.push('--bind', '/', '/')
+    // Recording '/' makes isWithinAnyAllowedWritePath and isAllowedWriteRoot
+    // say so, which is the '/'-write-root shape ancestorPinArgs treats
+    // specially. Nothing is ever restored for it: no read-deny tmpfs lands
+    // at '/'.
+    allowedWritePaths.push('/')
+    ancestorPinInsertAt = args.length
   }
   // denyWriteArgs is emitted after the denyRead loop below.
 
-  // Handle read restrictions by mounting tmpfs over denied paths
-  const readDenyPaths: string[] = []
-  const readAllowPaths = (readConfig?.allowWithinDeny || []).map(p =>
-    normalizePathForSandbox(p),
-  )
-  // Files masked by --ro-bind <source> <dest> below. Map of dest → source
-  // (/dev/null for read-deny, the sentinel fake for credential mask). Used
-  // to filter denyWriteArgs so that --ro-bind <host> <host> doesn't undo
-  // the mask, and to re-apply the correct source if a denyWrite ancestor
-  // bind re-exposes the dest.
-  const maskedFiles = new Map<string, string>()
-  // Directories masked by --tmpfs below, in emission (shallow-first) order.
-  // Used to filter denyWriteArgs the same way: a dir in both deny lists must
-  // not get its host contents re-bound on top of its own tmpfs.
-  const tmpfsDirs: string[] = []
+  // Handle read restrictions by mounting tmpfs over denied paths.
+  // Non-glob spellings arrive slash-free from normalizePathForSandbox — the
+  // comparisons below (hidden-by-tmpfs prefixes, the exact-match allowRead
+  // skip, pushReadDenyDirMounts' re-bind checks) depend on that.
 
-  // --tmpfs / would wipe all prior mounts (ro-bind /, write binds, deny binds).
-  // Expand a root deny into its direct children so the existing per-dir tmpfs
-  // + re-bind logic applies. Skip /proc and /dev: they're remounted by the
-  // caller after this function returns. Skip /sys: kernel interface, tmpfs
-  // over it breaks tooling and the host /sys is already read-only via ro-bind.
-  const rootSkip = new Set(['proc', 'dev', 'sys'])
-  for (const p of readConfig?.denyOnly || []) {
-    if (normalizePathForSandbox(p) === '/') {
-      for (const child of fs.readdirSync('/')) {
-        if (rootSkip.has(child)) continue
-        // A top-level symlink (/bin -> usr/bin on usr-merged systems) points
-        // under another top-level directory that is masked in its own right.
-        // Masking it again at its target would re-hide that subtree after an
-        // allowRead such as /usr had restored it.
-        if (isSymlink('/' + child)) continue
-        readDenyPaths.push('/' + child)
+  // The read-deny mounts emitted so far, in emission order: directories
+  // masked by --tmpfs with what their restore loops re-bound, and files
+  // masked by --ro-bind <source> <dest> (/dev/null for read-deny, the
+  // sentinel fake for a credential mask). `landing` is where each mount sits
+  // in the sandbox. Every later decision reads these records: the ancestor
+  // pins, the deny-bind emission filter and the re-application passes.
+  const readDenyTmpfsUnits: Array<{
+    landing: string
+    restoredWrites: RestoredMount[]
+    restoredReads: RestoredMount[]
+  }> = []
+  const fileMasks: Array<{ source: string; landing: string }> = []
+
+  // Replay the tmpfs units in order (bwrap is last-mount-wins): is `location`
+  // beneath a unit's tmpfs and not brought back by a restore since? A restore
+  // counts only where it lands. One reached through a symlink puts the
+  // target's inode at the NAME; the target's own path is still under the
+  // tmpfs, and asking there must not answer "brought back".
+  const isHiddenByTmpfs = (
+    location: string,
+    broughtBackBy: 'writes' | 'writes and reads',
+  ): boolean => {
+    const broughtBack = (restored: readonly RestoredMount[]): boolean =>
+      restored.some(r => isAtOrUnder(location, r.dest))
+    let hidden = false
+    for (const unit of readDenyTmpfsUnits) {
+      if (isAtOrUnder(location, unit.landing)) {
+        hidden = true
       }
-    } else {
-      readDenyPaths.push(p)
+      if (
+        broughtBack(unit.restoredWrites) ||
+        (broughtBackBy === 'writes and reads' &&
+          broughtBack(unit.restoredReads))
+      ) {
+        hidden = false
+      }
     }
+    return hidden
   }
+  // Entries a glob expansion produced for a directory it could not list.
+  // What the pattern matches beneath an allowed path in there was never
+  // found, so binding that path back over the tmpfs would show every one of
+  // those matches unmasked.
+  const unlistableDenyDirs = new Set(readConfig?.unlistableDenyDirs ?? [])
 
-  // Always hide /etc/ssh/ssh_config.d to avoid permission issues with OrbStack
-  // SSH is very strict about config file permissions and ownership, and they can
-  // appear wrong inside the sandbox causing "Bad owner or permissions" errors
-  //
-  // Skipped when readConfig is undefined (filesystem.disabled): no read
-  // policy means no implicit read denies either.
-  if (readConfig && fs.existsSync('/etc/ssh/ssh_config.d')) {
-    readDenyPaths.push('/etc/ssh/ssh_config.d')
+  // The credential masks, one fake per landing. Where two entries name one
+  // file ('~/.netrc' and its absolute form), the last is kept: it is the
+  // mask bubblewrap would leave in force there.
+  const credentialMaskFakes = new Map<string, string>()
+  for (const { realPath, fakePath } of maskedFileBinds ?? []) {
+    credentialMaskFakes.set(canonicalForm(realPath), fakePath)
   }
+  // Destinations a file mask has been placed at, or will be: one mount per
+  // destination. A second file mount lands on what the first put there, a
+  // character device for a /dev/null mask, which bubblewrap before 0.5.0
+  // does not take as a mount point: it refuses to start ("Can't create file
+  // at <dest>: Permission denied"). Seeded with the credential landings,
+  // which are emitted after this loop and win where both name one file.
+  const fileMaskLandings = new Set(credentialMaskFakes.keys())
 
-  // Normalize then sort shallow-first so tmpfs over ancestor dirs lands before
-  // /dev/null masks on descendant files. Otherwise a file-deny listed before
-  // a dir-deny in denyRead gets wiped when the ancestor tmpfs is applied.
-  // Depth is measured at the resolved target, which is where the mount lands.
-  const depth = (p: string) => resolveSymlinkDenyDest(p).split('/').length
-  const normalizedDenyPaths = readDenyPaths
-    .map(p => normalizePathForSandbox(p))
-    .sort((a, b) => depth(a) - depth(b))
-
-  // A read-denied directory symlink is masked at its target (see below).
-  // Record the symlink spellings of each target so allow and write paths
-  // written through the symlink (/var/run/user under /var/run -> /run) are
-  // re-bound at the target too.
-  const tmpfsAliases = new Map<string, string[]>()
-  for (const denyPath of normalizedDenyPaths) {
-    const target = resolveSymlinkDenyDest(denyPath)
-    if (target === denyPath || target === '/') continue
-    tmpfsAliases.set(target, [...(tmpfsAliases.get(target) ?? []), denyPath])
-  }
-  const throughAliases = (dir: string, paths: string[]): string[] => {
-    const aliases = tmpfsAliases.get(dir) ?? []
-    const translated = aliases.flatMap(alias =>
-      paths
-        .filter(p => p === alias || p.startsWith(alias + '/'))
-        .map(p => dir + p.slice(alias.length)),
+  // Every location the read section hides, each one where its mount lands:
+  // one per entry that mounts something — a directory's tmpfs, the stand-in
+  // tmpfs of an entry that could not be inspected or that resolves to '/', a
+  // file's /dev/null mask — and one per masked credential file. An entry that
+  // mounts nothing hides nothing, and must not cost a carve-out; a stand-in
+  // hides where it lands, which is above the entry that asked for it. A
+  // landing the loop below then skips as already hidden stays in this list:
+  // it refuses a carve-out the mounts alone would have allowed, which is the
+  // safe direction and one comparison fewer.
+  const readDeniedLocations = [
+    ...readDenyPlan().flatMap(({ mount, liftedFile }) =>
+      mount === undefined || liftedFile ? [] : [mount.landing],
+    ),
+    ...credentialMaskFakes.keys(),
+  ]
+  // What the read section hides at, inside, or around `target`, ignoring the
+  // tmpfs landing at `landing` and every deny above it — those are what a
+  // carve-out restored into that tmpfs is the exception to. Everything else
+  // that overlaps the target wins over the carve-out. Both sides are resolved
+  // locations: every read deny mounts where its entry resolves, and `target`
+  // is what the carve-out resolves to, so no spelling has to be guessed at.
+  // Returns the offending location, for the debug line.
+  const readDenialAround = (
+    target: string,
+    landing: string,
+  ): string | undefined =>
+    readDeniedLocations.find(
+      denied =>
+        !isAtOrUnder(landing, denied) &&
+        (isAtOrUnder(denied, target) || isAtOrUnder(target, denied)),
     )
-    return translated.length ? [...new Set([...paths, ...translated])] : paths
-  }
 
-  for (const normalizedPath of normalizedDenyPaths) {
-    if (!fs.existsSync(normalizedPath)) {
+  // What a tmpfs unit binds back. A path whose name lives at or beneath the
+  // landing of a credential deny is bound back by no unit, the library's own
+  // files apart. A path above such a landing is, and the credential deny,
+  // being deeper, is mounted after it.
+  const credentialLandings = readDenyPlan().flatMap(
+    ({ mount, isCredential }) =>
+      mount !== undefined && isCredential ? [mount.landing] : [],
+  )
+  const leftOut = new Set<string>()
+  const outsideCredentials = (p: string): boolean => {
+    const landing = credentialLandings.find(at =>
+      isAtOrUnder(nameLocationOf(p), at),
+    )
+    if (landing !== undefined && !leftOut.has(p)) {
+      leftOut.add(p)
       logForDebugging(
-        `[Sandbox Linux] Skipping non-existent read deny path: ${normalizedPath}`,
+        `[Sandbox Linux] ${p} is at or beneath the credential deny ${landing}: not bound back`,
+        { level: 'warn' },
+      )
+    }
+    return landing === undefined
+  }
+  const restorableReadPaths = readAllowPaths().filter(
+    p => ownReadAllowPaths().includes(p) || outsideCredentials(p),
+  )
+  const restorableWritePaths = allowedWritePaths.filter(outsideCredentials)
+
+  for (const { normalizedPath, mount, liftedFile } of readDenyPlan()) {
+    if (mount === undefined) {
+      logForDebugging(
+        `[Sandbox Linux] Read deny path mounts nothing this wrap can place (absent, or uninspectable, or a link to '/' with nothing but '/' holding it): ${normalizedPath}`,
+      )
+      continue
+    }
+    const { landing, isDirectory, isStandIn } = mount
+    // One mount per location. A tmpfs emitted so far already hides this
+    // place, and nothing bound back over it shows the host there again, so a
+    // mount here would be created inside that tmpfs and change nothing. This
+    // also collapses two spellings of one directory, and the entries a
+    // collapsed read-deny glob leaves beneath a directory it already denies.
+    if (isHiddenByTmpfs(landing, 'writes and reads')) {
+      logForDebugging(
+        `[Sandbox Linux] Skipping read deny already hidden by a denyRead tmpfs: ${landing}`,
       )
       continue
     }
 
-    const readDenyStat = fs.statSync(normalizedPath)
-    if (readDenyStat.isDirectory()) {
-      // bwrap refuses a symlink mount destination ("Can't mount on symlink
-      // destination"), which aborted every command for e.g. denyRead:
-      // ['/var/run']. Mount the tmpfs on the resolved target instead: it is
-      // the only inode the deny can protect, since the directory stays
-      // readable by its real name otherwise. normalizePathForSandbox keeps
-      // the symlink path when the target is "outside the boundary" (/var/run
-      // -> /run); that check guards allow paths against broadening, while
-      // resolving a deny can only narrow access. A symlink to / is left as
-      // is (bwrap fails closed) rather than masking the whole filesystem.
-      const resolvedDir = resolveSymlinkDenyDest(normalizedPath)
-      const denyDir = resolvedDir === '/' ? normalizedPath : resolvedDir
-      if (tmpfsDirs.includes(denyDir)) {
+    if (isDirectory) {
+      // A stand-in for an entry this wrap cannot vouch for hides everything
+      // beneath it: nothing under it can be vouched for either. So does a
+      // directory a glob expansion could not enumerate.
+      if (isStandIn) {
         logForDebugging(
-          `[Sandbox Linux] Skipping read deny already masked at ${denyDir}: ${normalizedPath}`,
+          `[Sandbox Linux] Read deny path ${normalizedPath} cannot be mounted where it names; hiding ${landing} instead`,
+          { level: 'warn' },
         )
-        continue
       }
-      tmpfsDirs.push(denyDir)
-      pushReadDenyDirMounts(
-        args,
-        denyDir,
-        throughAliases(denyDir, allowedWritePaths),
-        throughAliases(denyDir, readAllowPaths),
-      )
+      const unlistable =
+        unlistableDenyDirs.has(normalizedPath) ||
+        unlistableDenyDirs.has(landing)
+      if (unlistable) {
+        logForDebugging(
+          `[Sandbox Linux] Read-denied directory could not be listed when the glob was expanded; restoring nothing beneath it: ${landing}`,
+          { level: 'warn' },
+        )
+      }
+      const restoresNothing = isStandIn || unlistable
+      const restored = pushReadDenyDirMounts(args, {
+        landing,
+        allowedWritePaths: restoresNothing ? [] : restorableWritePaths,
+        readAllowPaths: restoresNothing ? [] : restorableReadPaths,
+        resolve: canonicalLocationOf,
+        readDenialAround: restoreTarget =>
+          readDenialAround(restoreTarget, landing),
+        nameLocation: nameLocationOf,
+      })
+      readDenyTmpfsUnits.push({ landing, ...restored })
     } else {
-      // For files, only an exact allowRead match overrides the deny. A
-      // directory allowRead does not un-deny a file specifically listed in
-      // denyRead — otherwise denyRead: ['.env'] + allowRead: ['.'] silently
-      // drops the .env deny.
-      if (readAllowPaths.includes(normalizedPath)) {
+      // For files, only an exact allowRead match overrides the deny: an
+      // entry that names this very file, through whatever symlinked
+      // directories. One that is a symlink to it names the link and lifts
+      // nothing, or a link planted at an allowRead path would cancel the deny
+      // of the file it points at. A directory allowRead does not un-deny a
+      // file specifically listed in denyRead — otherwise denyRead: ['.env']
+      // + allowRead: ['.'] silently drops the .env deny.
+      if (liftedFile) {
         logForDebugging(
           `[Sandbox Linux] Skipping read deny for re-allowed path: ${normalizedPath}`,
         )
         continue
       }
-      // For files, bind /dev/null instead of tmpfs. bwrap rejects symlink
-      // bind destinations, so the deny bind lands on the resolved target.
-      const denyDest = resolveSymlinkDenyDest(normalizedPath)
-      args.push('--ro-bind', '/dev/null', denyDest)
-      maskedFiles.set(denyDest, '/dev/null')
-      maskedFiles.set(normalizedPath, '/dev/null')
+      // One mask per destination (see fileMaskLandings): spellings of one
+      // file converge here, and each would otherwise mount over the last.
+      if (fileMaskLandings.has(landing)) {
+        logForDebugging(
+          `[Sandbox Linux] Skipping read deny at a destination a file mask already covers: ${normalizedPath} -> ${landing}`,
+        )
+        continue
+      }
+      fileMaskLandings.add(landing)
+      // For files, bind /dev/null instead of tmpfs, where the path resolves
+      // like every other read-deny mount.
+      args.push('--ro-bind', '/dev/null', landing)
+      fileMasks.push({ source: '/dev/null', landing })
     }
   }
 
   // Whole-file credential masks: same bind shape as a file read-deny,
-  // but the source is the sentinel-content fake instead of /dev/null.
-  // realPath was already normalized (tilde-expanded, realpath'd) by the
-  // caller; resolveSymlinkDenyDest covers the symlinked-credential case
-  // for the same reason as above. The fake's parent dir is explicitly
-  // ro-bound at the end of this function, so the bind source is never
-  // writable from inside the sandbox. Adding the dest to maskedFiles
-  // ensures a later denyWrite ro-bind over the same path doesn't undo
-  // the mask.
-  for (const { realPath, fakePath } of maskedFileBinds ?? []) {
-    const dest = resolveSymlinkDenyDest(realPath)
-    args.push('--ro-bind', fakePath, dest)
-    maskedFiles.set(dest, fakePath)
-    maskedFiles.set(realPath, fakePath)
+  // at the same place — where the path really resolves, which is what
+  // covers a credential dotfile that is a symlink into a dotfile manager's
+  // directory (~/.netrc, ~/.npmrc). realPath was already normalized
+  // (tilde-expanded, realpath'd) by the caller. The fake's parent dir is
+  // explicitly ro-bound at the end of this function, so the bind source is
+  // never writable from inside the sandbox.
+  for (const [landing, fakePath] of credentialMaskFakes) {
+    args.push('--ro-bind', fakePath, landing)
+    fileMasks.push({ source: fakePath, landing })
   }
 
+  // Ancestor pinning: the directories between a deny bind, file mask or
+  // read-deny tmpfs and its covering allowed write root carry no mount, so
+  // rename(2) on one moves the mount along with it and the path can be
+  // recreated unprotected (mv .git aside; mkdir .git; write .git/hooks/x),
+  // or, for a read-denied path, is simply not found by the next command's
+  // wrap and left readable under its new name. ancestorPinArgs says what is
+  // pinned and where. Seeds are landings because the walk takes dirname() of
+  // each: a symlink spelling would pin the chain of the link, not of where
+  // the mount sits. Deny binds, tmpfs units and masks are emitted later and
+  // land on top of both pins and covers.
+  const pinArgs = ancestorPinArgs(
+    [
+      ...denyWriteRawDests.keys(),
+      ...fileMasks.map(mask => mask.landing),
+      ...readDenyTmpfsUnits.map(unit => unit.landing),
+    ],
+    {
+      rootIsWriteRoot: isAllowedWriteRoot('/'),
+      isWithinAllowedWrite: isWithinAnyAllowedWritePath,
+      isAllowedWriteRoot,
+    },
+  )
+  args.splice(ancestorPinInsertAt, 0, ...pinArgs)
   // Emitting denyWrite last means these ro-binds layer on top of any write
   // paths the denyRead loop just re-bound. Before this ordering, tmpfs over
   // an ancestor of cwd would wipe the .git/hooks protection. But skip any
@@ -1444,32 +3074,65 @@ async function generateFilesystemArgs(
   //   if an allowed write path at-or-under that tmpfs covers the dest, the
   //   denyRead loop re-bound it (the .git/hooks case) and the write-deny bind
   //   is still required on top.
-  // allowedWritePaths hold unresolved paths (tmpfsDirs are resolved targets)
-  // while dest has been canonicalized, so each dest is tested under both
-  // spellings: they name the same inode after bwrap resolves the mount
-  // destinations, and a hit on either means the tmpfs really does cover this
-  // bind.
-  const isHiddenByTmpfs = (dest: string): boolean =>
-    tmpfsDirs.some(tmpfsDir => {
-      const underTmpfs = dest === tmpfsDir || dest.startsWith(tmpfsDir + '/')
-      if (!underTmpfs) return false
-      const reExposedByWriteBind = allowedWritePaths.some(
-        writePath =>
-          (writePath === tmpfsDir || writePath.startsWith(tmpfsDir + '/')) &&
-          (dest === writePath || dest.startsWith(writePath + '/')),
-      )
-      return !reExposedByWriteBind
-    })
-
+  // Both are decided by where the mask or tmpfs landed against the deny's
+  // canonical dest, which is where its bind lands.
   const emittedDenyWriteDests: string[] = []
+  // Write paths already restored read-only by a dropped deny bind, so two
+  // denies covering the same path emit one --ro-bind.
+  const restoredReadOnlyWritePaths = new Set<string>()
   for (let i = 0; i < denyWriteArgs.length; i += 3) {
     const dest = denyWriteArgs[i + 2]!
+    if (unmakeableDenyDests.has(dest)) continue
     const rawDest = denyWriteRawDests.get(dest) ?? dest
-    if (maskedFiles.has(dest)) continue
-    if (isHiddenByTmpfs(dest) || isHiddenByTmpfs(rawDest)) {
+    // A mask's landing, not its dest: the landing is where the mask's bind
+    // actually sits, and this deny's dest is canonical, so the two are
+    // comparable as written.
+    if (fileMasks.some(mask => mask.landing === dest)) continue
+    if (isHiddenByTmpfs(dest, 'writes')) {
       logForDebugging(
         `[Sandbox Linux] Skipping denyWrite bind already hidden by denyRead tmpfs: ${dest}`,
       )
+      // The tmpfs hides this dest but not a write path one of the units
+      // restored writable beneath it: that path is inside this write deny, so
+      // restore it read-only, where the unit left it. Emitting the dest's own
+      // bind instead would expose the read-denied directory around it.
+      // uncoveredWritePaths counts on this restore.
+      for (const unit of readDenyTmpfsUnits) {
+        for (const writeMount of unit.restoredWrites) {
+          const writePath = writeMount.dest
+          if (
+            !isAtOrUnder(writePath, dest) &&
+            !isAtOrUnder(writePath, rawDest)
+          ) {
+            continue
+          }
+          // A masked file needs no restore: its mask already holds it
+          // unreadable and unwritable. A read-only bind of the real file here
+          // would land ABOVE that mask, and the re-application below would
+          // then have to put the mask back over a bind this loop only just
+          // emitted — so skipping saves both that bind and its emitted-dest
+          // entry. A masked file strictly BENEATH a restored directory is the
+          // other case and stays: recording that directory is what puts its
+          // mask back on top. Masks and restores are both keyed by where they
+          // land, so one comparison answers for every spelling.
+          if (fileMasks.some(mask => mask.landing === writePath)) {
+            logForDebugging(
+              `[Sandbox Linux] Leaving a masked file to its mask inside dropped denyWrite bind ${dest}: ${writePath}`,
+            )
+            continue
+          }
+          if (restoredReadOnlyWritePaths.has(writePath)) continue
+          restoredReadOnlyWritePaths.add(writePath)
+          args.push('--ro-bind', writeMount.source, writePath)
+          // Like a deny bind, this one lands above whatever the read section
+          // mounted inside the write path, so the re-application passes below
+          // have to see it and put those mounts back.
+          emittedDenyWriteDests.push(writePath)
+          logForDebugging(
+            `[Sandbox Linux] Restoring write path read-only inside dropped denyWrite bind ${dest}: ${writePath}`,
+          )
+        }
+      }
       continue
     }
     args.push(denyWriteArgs[i]!, denyWriteArgs[i + 1]!, dest)
@@ -1482,37 +3145,48 @@ async function generateFilesystemArgs(
 
   // The inverse stacking problem: a denyWrite ro-bind whose dest strictly
   // contains a read-denied dir re-exposes that dir's real contents (the bind
-  // landed after the tmpfs). Re-apply the tmpfs on top, with the same write
-  // and allowRead re-binds the denyRead loop emitted.
-  for (const tmpfsDir of tmpfsDirs) {
-    if (emittedDenyWriteDests.some(dest => tmpfsDir.startsWith(dest + '/'))) {
+  // landed after the tmpfs). Re-apply the tmpfs on top, with the allowRead
+  // re-binds the denyRead loop emitted. A bind of '/' itself (allowOnly and
+  // denyWithinAllow both naming it) contains every one of them, so
+  // containment is root-aware. An allowed write path beneath such a tmpfs
+  // lies inside the emitted deny dest too, so the deny wins: it comes back
+  // read-only, visible as it was after the first pass but not writable.
+  // Deeper units and masks under the same dest follow in the same order as
+  // the first pass, so nothing restored here stays on top of one.
+  for (const unit of readDenyTmpfsUnits) {
+    const reExposingDest = emittedDenyWriteDests.find(dest =>
+      isStrictlyUnder(unit.landing, dest),
+    )
+    if (reExposingDest !== undefined) {
       logForDebugging(
-        `[Sandbox Linux] Re-applying denyRead tmpfs re-exposed by denyWrite bind: ${tmpfsDir}`,
+        `[Sandbox Linux] Re-applying denyRead tmpfs re-exposed by denyWrite bind: ${unit.landing}`,
       )
-      pushReadDenyDirMounts(
-        args,
-        tmpfsDir,
-        throughAliases(tmpfsDir, allowedWritePaths),
-        throughAliases(tmpfsDir, readAllowPaths),
-      )
+      // Name the paths that lose their write access here, and to which deny.
+      if (unit.restoredWrites.length > 0) {
+        logForDebugging(
+          `[Sandbox Linux] Restoring write paths read-only inside denyWrite bind ${reExposingDest}: ${unit.restoredWrites.map(w => w.dest).join(', ')}`,
+        )
+      }
+      // The recorded pairs go back as they are: each restore returns to where
+      // the first pass put it, from the source it vetted then. Write paths
+      // come back read-only, being inside the deny that re-exposed the tmpfs.
+      // The tmpfs goes back at the unit's landing, which is the destination
+      // the first pass gave bwrap for it.
+      args.push('--tmpfs', unit.landing)
+      for (const restored of [...unit.restoredWrites, ...unit.restoredReads]) {
+        args.push('--ro-bind', restored.source, restored.dest)
+      }
     }
   }
   // Same problem for masked files: the mask landed before the denyWrite
   // ancestor bind, so the real file is back. Re-apply the mask with its
   // original source (/dev/null for read-deny, the fake for credential mask).
-  for (const [maskedFile, source] of maskedFiles) {
-    if (emittedDenyWriteDests.some(dest => maskedFile.startsWith(dest + '/'))) {
-      // maskedFiles holds both the symlink path and its resolved target so
-      // the denyWrite skip-check above matches either. Re-emission must go
-      // to the target only — bwrap rejects a symlink bind dest (see
-      // resolveSymlinkDenyDest), and the target is masked independently:
-      // either its original mask survived (target outside this denyWrite
-      // ancestor) or its own iteration re-emits it here.
-      if (resolveSymlinkDenyDest(maskedFile) !== maskedFile) continue
+  for (const mask of fileMasks) {
+    if (emittedDenyWriteDests.some(dest => isAtOrUnder(mask.landing, dest))) {
       logForDebugging(
-        `[Sandbox Linux] Re-applying file mask re-exposed by denyWrite bind: ${maskedFile}`,
+        `[Sandbox Linux] Re-applying file mask re-exposed by denyWrite bind: ${mask.landing}`,
       )
-      args.push('--ro-bind', source, maskedFile)
+      args.push('--ro-bind', mask.source, mask.landing)
     }
   }
 
@@ -1526,6 +3200,18 @@ async function generateFilesystemArgs(
     args.push('--ro-bind', maskedFileStoreDir, maskedFileStoreDir)
   }
 
+  // INVARIANT, for the same reason: the empty directory the placeholders above
+  // bind from must never be writable from inside the sandbox. It lives under
+  // the system temp dir, so a caller's allowWrite or a host $TMPDIR under a
+  // default write path makes it writable — and a placeholder binds it onto a
+  // DENIED destination, so a write to the source lands at the deny. Emit last,
+  // like the store, to overlay any earlier --bind that covers it. A same-uid
+  // process on the host can still swap the source between wrap and run, which
+  // is outside what this library defends against.
+  if (emptySource !== undefined) {
+    args.push('--ro-bind', emptySource, emptySource)
+  }
+
   return args
 }
 
@@ -1536,18 +3222,8 @@ async function generateFilesystemArgs(
  * This implementation uses a custom apply-seccomp binary to block Unix domain socket
  * creation for user commands while allowing network infrastructure:
  *
- * Stage 1: Outer bwrap - Network and filesystem isolation (NO seccomp)
- *   - Bubblewrap starts with isolated network namespace (--unshare-net)
- *   - Bubblewrap applies PID namespace isolation (--unshare-pid and --proc)
- *   - Filesystem restrictions are applied (read-only mounts, bind mounts, etc.)
- *   - Socat processes start and connect to Unix socket bridges (can use socket(AF_UNIX, ...))
- *
- * Stage 2: apply-seccomp - Nested PID namespace + seccomp filter
- *   - apply-seccomp creates a nested user+PID+mount namespace and remounts /proc
- *   - Inside, apply-seccomp becomes PID 1 (non-dumpable init/reaper)
- *   - Forks, sets PR_SET_NO_NEW_PRIVS, applies seccomp via prctl(PR_SET_SECCOMP)
- *   - Execs user command with seccomp active (cannot create new Unix sockets)
- *   - User command cannot see or ptrace bwrap/bash/socat (separate PID namespace)
+ * The two stages are described in README.md, "Unix Socket Restrictions
+ * (Linux)".
  *
  * This solves the conflict between:
  * - Security: Blocking arbitrary Unix socket creation in user commands
@@ -1579,12 +3255,18 @@ async function generateFilesystemArgs(
  * - To use sandboxing without Unix socket blocking on unsupported architectures,
  *   set allowAllUnixSockets: true in your configuration
  * Dependencies are checked by checkLinuxDependencies() before enabling the sandbox.
+ *
+ * CALLER OBLIGATION: the euid and capability decisions behind the returned
+ * string are made here, in the process that builds it, so the string must be
+ * run by a process with the same euid and the same capability bounding and
+ * inheritable sets.
  */
 export async function wrapCommandWithSandboxLinux(
   params: LinuxSandboxParams,
 ): Promise<string> {
   const {
     command,
+    commandId,
     needsNetworkRestriction,
     httpSocketPath,
     socksSocketPath,
@@ -1592,15 +3274,16 @@ export async function wrapCommandWithSandboxLinux(
     socksProxyPort,
     proxyAuthToken,
     caCertPath,
-    readConfig,
-    writeConfig,
+    javaAgentJarPath,
     unsetEnvVars,
     setEnvVars,
     maskedFileBinds,
     maskedFileStoreDir,
     enableWeakerNestedSandbox,
+    allowNestedUserNamespaces,
     allowAllUnixSockets,
     binShell,
+    gitSafeDirectories,
     seccompConfig,
     bwrapPath,
     socatPath,
@@ -1611,6 +3294,12 @@ export async function wrapCommandWithSandboxLinux(
   trustedLauncher?.assertUnchanged()
   if (trustedLauncher?.workloadData)
     throw new Error('Previous trusted Linux workload data was not consumed')
+  // bubblewrap takes no patterns, so every path here is a name. The literal
+  // lists are folded into the lists they belong to, once, so that nothing
+  // below can read a list and miss them; a pattern in `allowOnly` that is no
+  // name is dropped by the fold (see writeNamesOf).
+  const readConfig = readNamesOf(params.readConfig)
+  const writeConfig = writeNamesOf(params.writeConfig)
 
   // Determine if we have restrictions to apply
   // Read: denyOnly pattern - empty array means no restrictions
@@ -1622,13 +3311,15 @@ export async function wrapCommandWithSandboxLinux(
   const hasEnvRestrictions =
     (unsetEnvVars !== undefined && unsetEnvVars.length > 0) ||
     (setEnvVars !== undefined && Object.keys(setEnvVars).length > 0)
+  const hasGitConfig = (gitSafeDirectories?.length ?? 0) > 0
 
   // Check if we need any sandboxing
   if (
     !needsNetworkRestriction &&
     !hasReadRestrictions &&
     !hasWriteRestrictions &&
-    !hasEnvRestrictions
+    !hasEnvRestrictions &&
+    !hasGitConfig
   ) {
     return command
   }
@@ -1641,6 +3332,14 @@ export async function wrapCommandWithSandboxLinux(
   // decrements so the count does not leak.
   activeSandboxCount++
   const countedAfter = forcedCleanups
+
+  // One encoded key for both carriers below (SRT_ENCODED_CMD for the seccomp
+  // observer, the proxy username for network denies), so a violation seen
+  // through either resolves to the same registry entry. macOS derives its log
+  // tag from a single key the same way.
+  const attributionKey = encodeSandboxedCommand(
+    attributionKeyFor(command, commandId),
+  )
 
   const bwrapArgs: string[] = ['--new-session', '--die-with-parent']
   const workloadEnvironment = new Map<string, string>()
@@ -1683,10 +3382,15 @@ export async function wrapCommandWithSandboxLinux(
       if (!applySeccompPrefix) {
         logForDebugging(
           '[Sandbox Linux] apply-seccomp binary not available - unix socket blocking disabled. ' +
-            'Install @anthropic-ai/sandbox-runtime globally for full protection.',
+            'Install @brglng/sandbox-runtime globally for full protection.',
           { level: 'warn' },
         )
       } else {
+        if (!trustedLauncher) {
+          applySeccompPrefix =
+            helperEnvironmentPrefix(allowNestedUserNamespaces === true) +
+            applySeccompPrefix
+        }
         logForDebugging(
           '[Sandbox Linux] Applying seccomp filter for Unix socket blocking',
         )
@@ -1710,9 +3414,8 @@ export async function wrapCommandWithSandboxLinux(
       if (fs.existsSync(observeSocketPath)) {
         bwrapArgs.push('--bind', observeSocketPath, observeSocketPath)
         // Observation metadata belongs only to apply-seccomp in trusted mode.
-        const encoded = encodeSandboxedCommand(command)
         if (trustedLauncher) {
-          trustedSeccompEnvironment = `SRT_OBSERVE_SOCK=${quote([observeSocketPath])} SRT_ENCODED_CMD=${quote([encoded])} `
+          trustedSeccompEnvironment = `SRT_OBSERVE_SOCK=${quote([observeSocketPath])} SRT_ENCODED_CMD=${quote([attributionKey])} `
         } else {
           bwrapArgs.push(
             '--setenv',
@@ -1720,7 +3423,7 @@ export async function wrapCommandWithSandboxLinux(
             observeSocketPath,
             '--setenv',
             'SRT_ENCODED_CMD',
-            encoded,
+            attributionKey,
           )
         }
       } else {
@@ -1745,6 +3448,23 @@ export async function wrapCommandWithSandboxLinux(
       // sentinel; bwrap --setenv replaces any inherited value of NAME.
       for (const [name, value] of Object.entries(setEnvVars ?? {})) {
         setWorkloadEnv(name, value)
+      }
+    }
+
+    // ========== GIT CONFIG (safe.directory) ==========
+    // Under `--unshare-user` the repo owner's uid is unmapped so git
+    // sees dubious ownership. `buildPosixGitSafeDirEnv` composes
+    // against the child's actual starting env (process.env inherited,
+    // unsetEnvVars dropped, setEnvVars overlaid) so an ambient
+    // GIT_CONFIG_COUNT is continued, not clobbered.
+    if (gitSafeDirectories && gitSafeDirectories.length > 0) {
+      const gitCfg = buildPosixGitSafeDirEnv({
+        safeDirs: gitSafeDirectories,
+        unsetEnvVars,
+        setEnvVars,
+      })
+      for (const [name, value] of Object.entries(gitCfg)) {
+        bwrapArgs.push('--setenv', name, value)
       }
     }
 
@@ -1790,10 +3510,26 @@ export async function wrapCommandWithSandboxLinux(
           caCertPath,
           proxyAuthToken,
           writeConfig === undefined,
+          attributionKey,
         )
         for (const entry of proxyEnv) {
           const eq = entry.indexOf('=')
           setWorkloadEnv(entry.slice(0, eq), entry.slice(eq + 1))
+        }
+
+        // JVMs ignore the proxy env vars above; the agent jar translates
+        // them into system properties + an Authenticator at JVM start
+        // (see java-proxy-agent.ts). Composed against the inherited value
+        // so a caller's own JAVA_TOOL_OPTIONS survives.
+        const javaToolOptions = trustedLauncher
+          ? undefined
+          : buildJavaToolOptions({
+              agentJarPath: javaAgentJarPath,
+              unsetEnvVars,
+              inherited: process.env.JAVA_TOOL_OPTIONS,
+            })
+        if (javaToolOptions !== undefined) {
+          bwrapArgs.push('--setenv', 'JAVA_TOOL_OPTIONS', javaToolOptions)
         }
 
         // Add host proxy port environment variables for debugging/transparency
@@ -1815,13 +3551,18 @@ export async function wrapCommandWithSandboxLinux(
     }
 
     // ========== FILESYSTEM RESTRICTIONS ==========
-    const fsArgs = await generateFilesystemArgs(
+    const fsArgs = generateFilesystemArgs(
       readConfig,
       writeConfig,
       maskedFileBinds,
       maskedFileStoreDir,
     )
+    const mountsStart = bwrapArgs.length
     bwrapArgs.push(...fsArgs)
+    const mounts = {
+      start: mountsStart,
+      end: bwrapArgs.length,
+    }
 
     // Always bind /dev
     bwrapArgs.push('--dev', '/dev')
@@ -1834,26 +3575,64 @@ export async function wrapCommandWithSandboxLinux(
     // outside the sandbox. But, --proc is not available when running in unprivileged docker containers
     // so we support running without it if explicitly requested.
     bwrapArgs.push('--unshare-pid')
+    // --unshare-user in both modes: bwrap only auto-creates a userns when
+    // EUID != 0. A root parent in an unprivileged container (Docker's
+    // default: EUID=0 without CAP_SYS_ADMIN) would otherwise try a direct
+    // clone and EPERM.
+    const euid = process.geteuid?.()
+    const hasSetfcap = processHasBoundingCapability(CAP_SETFCAP)
+    if (euid === 0 && !hasSetfcap && !setfcapMissingLogged) {
+      setfcapMissingLogged = true
+      logForDebugging(`[Sandbox Linux] ${CAP_SETFCAP_MISSING_MESSAGE}`, {
+        level: 'warn',
+      })
+    }
+    bwrapArgs.push(
+      '--unshare-user',
+      ...capabilityArgs({
+        euid,
+        hasSetfcap,
+        usesSeccompHelper: applySeccompPrefix !== undefined,
+      }),
+    )
     if (!enableWeakerNestedSandbox) {
       // Mount fresh /proc if PID namespace is isolated (secure mode).
-      // --unshare-user + --cap-drop ALL: bwrap only auto-creates a userns
-      // when EUID != 0, so a root parent would otherwise leave the sandboxed
-      // command with full caps in the initial userns (CAP_SYS_ADMIN → remount
-      // rw over --ro-bind / /). Force the userns and explicitly drop caps so
-      // the sandboxed process cannot remount regardless of parent EUID.
-      // apply-seccomp does not need caps here — it creates its own nested
-      // userns to obtain CAP_SYS_ADMIN for its PID+mount unshare (see below).
-      bwrapArgs.push('--unshare-user', '--cap-drop', 'ALL', '--proc', '/proc')
+      bwrapArgs.push('--proc', '/proc')
     } else {
-      // --unshare-user: bwrap only auto-adds this when EUID != 0. In an
-      // unprivileged container (Docker's default: EUID=0 without
-      // CAP_SYS_ADMIN), bwrap assumes it has caps, tries direct clone,
-      // and EPERMs. Force the userns path so bwrap starts at all.
-      //
       // --bind /proc /proc: apply-seccomp's nested-userns path writes
       // /proc/self/setgroups and uid_map. Without --proc above, the
-      // --ro-bind / / leaves /proc read-only and those writes EROFS.
-      bwrapArgs.push('--unshare-user', '--bind', '/proc', '/proc')
+      // --ro-bind / / leaves /proc read-only and those writes EROFS; a
+      // fresh proc mount is what an unprivileged container refuses.
+      bwrapArgs.push('--bind', '/proc', '/proc')
+    }
+
+    // The caller's environment decides nothing about the command's namespaces:
+    // the variable is cleared after every other environment operation, which
+    // bubblewrap applies in argument order, and helperEnvironmentPrefix sets it.
+    bwrapArgs.push('--unsetenv', NESTED_USERNS_ENV)
+
+    // With no helper to refuse user namespaces, bubblewrap is asked to. Never
+    // beside the helper, which makes one of its own, and not under
+    // enableWeakerNestedSandbox: bubblewrap does it by writing a sysctl, and
+    // dies on the read-only /proc/sys of an unprivileged container.
+    if (
+      applySeccompPrefix === undefined &&
+      allowNestedUserNamespaces !== true
+    ) {
+      const bwrap = enableWeakerNestedSandbox
+        ? null
+        : (bwrapPath ?? whichSync('bwrap'))
+      if (bwrap !== null && bwrapCanDisableUserns(bwrap)) {
+        bwrapArgs.push('--disable-userns')
+      } else if (!noUsernsLimitLogged) {
+        noUsernsLimitLogged = true
+        logForDebugging(
+          '[Sandbox Linux] no seccomp helper in use, and bubblewrap cannot disable user namespaces ' +
+            '(needs 0.8.0 or later, not setuid, and no enableWeakerNestedSandbox) - ' +
+            'a sandboxed command that creates one can undo the write denies',
+          { level: 'warn' },
+        )
+      }
     }
 
     // The helper creates its own user namespace. In weaker nested mode,
@@ -1997,10 +3776,12 @@ export async function wrapCommandWithSandboxLinux(
       bwrapArgs.push('--', shell, '-c', command)
     }
 
-    const wrappedCommand = quote([
+    const wrappedCommand = renderBwrapInvocation(
       trustedLauncher?.bwrapPath ?? bwrapPath ?? 'bwrap',
-      ...bwrapArgs,
-    ])
+      bwrapArgs,
+      mounts,
+      trustedLauncher !== undefined,
+    )
 
     const restrictions = []
     if (needsNetworkRestriction) restrictions.push('network')

@@ -77,8 +77,11 @@ function RExec {
   if (-not $p.WaitForExit(30000)) {
     try { $p.Kill($true) } catch { }
     $p.WaitForExit()
-    throw ("RExec: TIMEOUT after 30s. argv: $($argv -join ' ')`n" +
-           "stderr: $($se.Result)`nstdout: $($so.Result)")
+    # Through the host, not the exception: the error view truncates a long
+    # message, and the child's output is what says where it stopped.
+    Write-Host "RExec timeout: stderr:`n$($se.Result)"
+    Write-Host "RExec timeout: stdout:`n$($so.Result)"
+    throw "RExec: TIMEOUT after 30s (child output above)"
   }
   $exit  = $p.ExitCode
   $raw   = $so.Result + $se.Result
@@ -129,11 +132,16 @@ if ($k32::GetLongPathName($Root.FullName, $lp, 1024) -gt 0) {
 }
 Write-Host "smoke-aces: scratch=$Root"
 
+# The scratch-root grant has a holder of its own: `acl restore` is
+# refused while the restoring holder still has a grant recorded.
+$grantHolder = Start-Process -FilePath $pwsh -PassThru -WindowStyle Hidden `
+  -ArgumentList @('-NoProfile','-Command','Start-Sleep 3600')
+
 try {
   # The sandbox user has no implicit access to the broker's
   # %TEMP%; grant the scratch root so reads/writes inside it
   # succeed BEFORE the per-row deny ACE is layered on.
-  Stdin @('acl','grant','--holder-pid',$PID,
+  Stdin @('acl','grant','--holder-pid',$grantHolder.Id,
           '--sandbox-user-sid',$sbSid) `
         "{`"write`":[`"$($Root -replace '\\','\\')`"]}"
 
@@ -249,6 +257,47 @@ try {
     & $Exe acl recover 2>&1 | Out-Null
   }
 
+  # ── A32: one path in BOTH deny lists keeps the read deny ────────
+  # One holder, one batch: unlike A13, where two holders meet and
+  # `effective_ace` takes the max over their rows.
+  $f32 = Join-Path $Root 'a32.txt'
+  'A32-DATA' | Set-Content -Encoding ASCII $f32
+  $d32 = Join-Path $Root 'a32dir'
+  $null = New-Item -ItemType Directory -Path $d32
+  $i32 = Join-Path $d32 'inside.txt'
+  'A32-INSIDE' | Set-Content -Encoding ASCII $i32
+  $h32 = Start-Process -FilePath $cmd -PassThru -WindowStyle Hidden `
+         -ArgumentList '/c','timeout','/t','120','/nobreak'
+  try {
+    Stamp @{ denyRead = @($f32, $d32); denyWrite = @($f32, $d32) } $h32.Id
+    foreach ($p in @($f32, $i32)) {
+      $r = RExec @('--', $cmd, '/c', "type `"$p`"")
+      if ($r.exit -eq 0 -or $r.out -match 'A32-') {
+        throw "A32: '$p' is in denyRead and denyWrite and the child " +
+              "READ it. raw: $($r.raw)"
+      }
+    }
+    $r = RExec @('--', $cmd, '/c', "echo nope> `"$f32`"")
+    if ($r.exit -eq 0) {
+      throw "A32: child WRITE succeeded (should be denied). raw: $($r.raw)"
+    }
+  } finally {
+    Stop-Process -Id $h32.Id -Force -ea SilentlyContinue
+    & $Exe acl recover 2>&1 | Out-Null
+  }
+  # The same for one command's own lists, in the other order.
+  $r = RExec @('--deny-write', $f32, '--deny-read', $f32, '--',
+               $cmd, '/c', "type `"$f32`"")
+  if ($r.exit -eq 0 -or $r.out -match 'A32-') {
+    throw "A32: per-exec --deny-write and --deny-read on one file and " +
+          "the child READ it. raw: $($r.raw)"
+  }
+  $r = RExec @('--', $cmd, '/c', "type `"$f32`"")
+  if ($r.out -notmatch 'A32-DATA') {
+    throw "A32: still denied once nothing holds it. raw: $($r.raw)"
+  }
+  Write-Host 'A32 ok: a path in both deny lists — read denied, write denied'
+
   # ── A28: per-exec error after stamp → PerExecRestore Drop runs ──
   $f28 = Join-Path $Root 'a28.txt'
   'A28-DATA' | Set-Content -Encoding ASCII $f28
@@ -362,13 +411,130 @@ try {
   }
   Write-Host ('A30 ok: hardlink guard — per-exec AND session ' +
               'acl stamp refuse multi-link Deny targets')
+
+  # ── A31: non-existent deny target → placeholder-create + stamp ──
+  # `acl stamp` mkdirs each missing intermediate + creates an empty
+  # leaf; leaf gets the full Deny mask, intermediates get an
+  # object-only deny-DELETE (so rename/rmdir of an intermediate is
+  # blocked too). Placeholders are PERMANENT (leave-in-place):
+  # `acl restore` strips the ACEs but never deletes the file/dir.
+  $leaf31 = Join-Path $Root 'a31\secrets\token'
+  if (Test-Path (Join-Path $Root 'a31')) {
+    throw 'A31 pre: a31 subtree already exists'
+  }
+  Stamp @{ denyRead = @($leaf31) }
+  # (a) placeholder chain exists; leaf is an empty file with a
+  #     sb-user Deny ACE; child `type` denied.
+  if (-not (Test-Path $leaf31 -PathType Leaf)) {
+    throw 'A31(a): placeholder leaf not created'
+  }
+  if (-not (Has-SbAce $leaf31)) {
+    throw 'A31(a): placeholder leaf has no sb-user Deny ACE'
+  }
+  $r = RExec @('--', $cmd, '/c', "type `"$leaf31`"")
+  if ($r.exit -eq 0) {
+    throw "A31(a): child read placeholder leaf. raw: $($r.raw)"
+  }
+  # (b) child cannot delete/rename the placeholder chain (full
+  #     Deny on leaf, deny-DELETE on intermediates, DenyFdc on
+  #     parents).
+  $r = RExec @('--', $cmd, '/c', "del /f `"$leaf31`"")
+  if (-not (Test-Path $leaf31)) {
+    throw "A31(b): child deleted placeholder leaf. raw: $($r.raw)"
+  }
+  $mid31 = Join-Path $Root 'a31\secrets'
+  $r = RExec @('--', $cmd, '/c',
+               "ren `"$mid31`" secrets2 && mkdir `"$mid31`"")
+  if (Test-Path (Join-Path $Root 'a31\secrets2')) {
+    throw ("A31(b): child renamed placeholder intermediate. " +
+           "raw: $($r.raw)")
+  }
+  # (c) restore strips the ACEs; placeholder chain LEFT IN PLACE
+  #     (leave-in-place — never delete what the user may have
+  #     written into).
+  Restore $PID
+  if ((Has-SbAce $leaf31) -or (Has-SbAce $mid31)) {
+    throw 'A31(c): placeholder chain still has sb-user ACE after restore'
+  }
+  if (-not (Test-Path $leaf31 -PathType Leaf)) {
+    throw ('A31(c): placeholder leaf gone after restore ' +
+           '(should be left in place)')
+  }
+  Write-Host ('A31 ok: non-existent deny target → placeholder ' +
+              'chain created+stamped, delete/rename blocked, ' +
+              'ACEs stripped and chain left in place on restore')
+
+  # (d) trailing `\` ⇒ leaf materialized as a DIRECTORY.
+  $dir31 = Join-Path $Root 'a31d\hooks'
+  Stamp @{ denyRead = @($dir31 + '\') }
+  if (-not (Test-Path $dir31 -PathType Container)) {
+    throw 'A31(d): trailing-\ deny target not created as directory'
+  }
+  if (-not (Has-SbAce $dir31)) {
+    throw 'A31(d): dir placeholder leaf has no sb-user Deny ACE'
+  }
+  Restore $PID
+  Write-Host 'A31(d) ok: trailing-\ ⇒ directory placeholder'
+
+  # (e) broker-unwritable deny target soft-drops (exit 0) — the
+  #     sandbox cannot create there either. Constructed: deny the
+  #     REAL user create under $Root\a31e so `create_placeholder_
+  #     chain` hits PermissionDenied even on the elevated CI
+  #     runner. `Stamp` throws on nonzero exit, so reaching the
+  #     next line is the assertion.
+  $unw = Join-Path $Root 'a31e'
+  New-Item -ItemType Directory $unw | Out-Null
+  $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $me, 'CreateFiles,CreateDirectories', 'Deny')
+  $a = Get-Acl $unw; $a.AddAccessRule($rule); Set-Acl $unw $a
+  Stamp @{ denyRead = @((Join-Path $unw 'sub\token')) }
+  if (Test-Path (Join-Path $unw 'sub')) {
+    throw 'A31(e): placeholder created under broker-unwritable dir'
+  }
+  $a.RemoveAccessRule($rule) | Out-Null; Set-Acl $unw $a
+  Write-Host 'A31(e) ok: broker-unwritable deny target soft-drops'
+
+  # ── A33: restore is refused while its holder has a grant ────────
+  $d33 = Join-Path $Root 'a33'
+  New-Item -ItemType Directory -Path $d33 -Force | Out-Null
+  $f33 = Join-Path $d33 'secret.txt'
+  'A33' | Set-Content -Encoding ASCII $f33
+  $h33 = Start-Process -FilePath $pwsh -PassThru -WindowStyle Hidden `
+    -ArgumentList @('-NoProfile','-Command','Start-Sleep 120')
+  try {
+    Stdin @('acl','grant','--holder-pid',$h33.Id,
+            '--sandbox-user-sid',$sbSid) `
+          "{`"write`":[`"$($d33 -replace '\\','\\')`"]}"
+    Stamp @{ denyWrite = @($f33) } $h33.Id
+    $out = & $Exe acl restore --holder-pid $h33.Id `
+             --sandbox-user-sid $sbSid --json 2>$null
+    $code = $LASTEXITCODE
+    $st = @(($out | ConvertFrom-Json) | ForEach-Object { $_.status } |
+            Sort-Object -Unique)
+    if ($code -eq 0 -or ($st -join ',') -ne 'grantPending') {
+      throw ("A33: restore with a grant recorded: exit=$code " +
+             "statuses=$($st -join ',') (want non-zero, grantPending)")
+    }
+    if (-not (Has-SbAce $f33)) {
+      throw 'A33: deny ACE removed by a refused restore'
+    }
+    Run @('acl','revoke','--holder-pid',$h33.Id,'--sandbox-user-sid',$sbSid)
+    Run @('acl','restore','--holder-pid',$h33.Id,'--sandbox-user-sid',$sbSid)
+    if (Has-SbAce $f33) {
+      throw 'A33: deny ACE still present after revoke + restore'
+    }
+    Write-Host ('A33 ok: restore refused while the holder has a grant, ' +
+                'released after revoke')
+  } finally { Stop-Process -Id $h33.Id -Force -ea SilentlyContinue }
 }
 finally {
-  & $Exe acl revoke  --holder-pid $PID --sandbox-user-sid $sbSid 2>&1 | Out-Null
+  & $Exe acl revoke  --holder-pid $grantHolder.Id --sandbox-user-sid $sbSid 2>&1 | Out-Null
+  Stop-Process -Id $grantHolder.Id -Force -ea SilentlyContinue
   & $Exe acl restore --holder-pid $PID --sandbox-user-sid $sbSid 2>&1 | Out-Null
   & $Exe acl recover 2>&1 | Out-Null
   if (Test-Path $Root) { Remove-Item -Recurse -Force $Root -ea SilentlyContinue }
   & $Exe uninstall --sublayer-guid $Sublayer 2>&1 | Out-Null
 }
 
-Write-Host 'smoke-aces: PASS (A2/A2(reg)/A4/A5/A13/A28/A29/A30)'
+Write-Host 'smoke-aces: PASS (A2/A2(reg)/A4/A5/A13/A28/A29/A30/A31)'

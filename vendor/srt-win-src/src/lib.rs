@@ -27,7 +27,12 @@ pub mod token;
 pub mod winsta;
 
 pub mod acl;
+pub mod ambient;
 pub mod path_id;
+pub mod persist;
+pub mod profile;
+pub mod profile_plan;
+pub mod reg;
 pub mod state_db;
 
 pub mod dpapi;
@@ -36,4 +41,5 @@ pub mod user;
 
 pub mod cert_store;
 pub mod logon;
+pub mod probe;
 pub mod runner;

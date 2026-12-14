@@ -1,4 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test'
+import { captured } from '../helpers/captured.js'
 import { spawn, spawnSync } from 'node:child_process'
 import {
   createServer as createHttpServer,
@@ -333,7 +334,10 @@ describe.if(isLinux)('structured env masking on Linux (bwrap)', () => {
     expect(result.status).toBe(0)
     const seen = result.stdout.trim()
     expect(seen.startsWith(SENTINEL_PREFIX)).toBe(true)
-    expect(seen.length).toBe(SENTINEL_PREFIX.length + 36)
+    // DB_URL is longer than the 47-byte base sentinel, so the mint pads the
+    // sentinel to the real value's byte length (length-matched sentinels
+    // keep Content-Length invariant under body substitution).
+    expect(seen.length).toBe(Buffer.byteLength(DB_URL))
     expect(SandboxManager.getSentinelRegistry().lookupReal(seen)).toBe(DB_URL)
 
     // Restore the suite-level (extract) config for any following tests.
@@ -454,17 +458,23 @@ describe.if(isLinux)(
   () => {
     const VAR = 'SRT_TEST_E2E_DB_URL'
     const HOST_A = 'localhost'
-    const HOST_B = 'localtest.me'
+    const HOST_B = 'host-b.localhost'
 
     let upstream: Server
     let upstreamPort: number
-    let lastHeaders: IncomingHttpHeaders | undefined
+    const lastHeaders = captured<IncomingHttpHeaders>()
+    const lastBody = captured<string>()
 
     beforeAll(async () => {
       upstream = createHttpServer((req, res) => {
-        lastHeaders = req.headers
-        res.writeHead(200)
-        res.end('ok')
+        lastHeaders.value = req.headers
+        let body = ''
+        req.on('data', c => (body += c))
+        req.on('end', () => {
+          lastBody.value = body
+          res.writeHead(200)
+          res.end('ok')
+        })
       })
       await new Promise<void>(r => upstream.listen(0, '127.0.0.1', () => r()))
       upstreamPort = (upstream.address() as AddressInfo).port
@@ -508,7 +518,7 @@ describe.if(isLinux)(
     async function curlViaManagerProxy(
       url: string,
       bearer: string,
-      resolve?: string,
+      body?: string,
     ): Promise<number> {
       const proxyPort = SandboxManager.getProxyPort()!
       const authToken = SandboxManager.getProxyAuthToken()!
@@ -518,10 +528,14 @@ describe.if(isLinux)(
         '10',
         '--proxy',
         `http://srt:${authToken}@127.0.0.1:${proxyPort}`,
+        // An empty list overrides NO_PROXY, which would send curl around
+        // the proxy under test for 127.0.0.1.
+        '--noproxy',
+        '',
         '-H',
         `Authorization: Bearer ${bearer}`,
       ]
-      if (resolve) args.push('--resolve', resolve)
+      if (body !== undefined) args.push('--data-binary', body)
       args.push(url)
       const child = spawn('curl', args)
       child.stdout.on('data', () => {})
@@ -544,13 +558,34 @@ describe.if(isLinux)(
       expect(sentinel).not.toContain(DB_PASSWORD)
 
       // Proxy leg: the sentinel reaches HOST_A as the real password.
-      lastHeaders = undefined
+      lastHeaders.clear()
       const exit = await curlViaManagerProxy(
         `http://${HOST_A}:${upstreamPort}/`,
         sentinel,
       )
       expect(exit).toBe(0)
-      expect(lastHeaders?.authorization).toBe(`Bearer ${DB_PASSWORD}`)
+      expect(lastHeaders.value?.authorization).toBe(`Bearer ${DB_PASSWORD}`)
+    }, 20000)
+
+    test('a sentinel in a POST body reaches the injectHost as the real password', async () => {
+      const wrapped = await SandboxManager.wrapWithSandbox(
+        `sh -c "printenv ${VAR} | sed -E 's|.*://[^:]+:([^@]+)@.*|\\\\1|'"`,
+      )
+      const sentinel = runInSandbox(wrapped).stdout.trim()
+      expect(sentinel.startsWith(SENTINEL_PREFIX)).toBe(true)
+
+      // Body leg: the tool POSTs the credential in a JSON payload instead
+      // of a header; the manager proxy substitutes in the body stream.
+      lastHeaders.clear()
+      lastBody.clear()
+      const exit = await curlViaManagerProxy(
+        `http://${HOST_A}:${upstreamPort}/`,
+        sentinel,
+        `{"password":"${sentinel}"}`,
+      )
+      expect(exit).toBe(0)
+      expect(lastBody.value).toBe(`{"password":"${DB_PASSWORD}"}`)
+      expect(lastHeaders.value?.authorization).toBe(`Bearer ${DB_PASSWORD}`)
     }, 20000)
 
     test('a non-injectHost destination receives the sentinel unchanged', async () => {
@@ -560,17 +595,16 @@ describe.if(isLinux)(
       const sentinel = runInSandbox(wrapped).stdout.trim()
 
       // HOST_B is allowlisted but NOT in this entry's injectHosts. The
-      // proxy dials localtest.me (publicly resolves to 127.0.0.1) and
-      // forwards the sentinel as-is — fails closed.
-      lastHeaders = undefined
+      // proxy resolves it to loopback (a `.localhost` name) and forwards
+      // the sentinel as-is — fails closed.
+      lastHeaders.clear()
       const exit = await curlViaManagerProxy(
         `http://${HOST_B}:${upstreamPort}/`,
         sentinel,
-        `${HOST_B}:${upstreamPort}:127.0.0.1`,
       )
       expect(exit).toBe(0)
-      expect(lastHeaders?.authorization).toBe(`Bearer ${sentinel}`)
-      expect(lastHeaders?.authorization).not.toContain(DB_PASSWORD)
+      expect(lastHeaders.value?.authorization).toBe(`Bearer ${sentinel}`)
+      expect(lastHeaders.value?.authorization).not.toContain(DB_PASSWORD)
     }, 20000)
   },
 )

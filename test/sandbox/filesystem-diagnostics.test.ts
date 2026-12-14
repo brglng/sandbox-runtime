@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
 import { rejects } from 'node:assert/strict'
-import type { ChildProcess } from 'node:child_process'
+import type { ChildProcessByStdio } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { PassThrough } from 'node:stream'
+import { PassThrough, type Readable } from 'node:stream'
 import { createSandboxManager } from '../../src/index.js'
 import { createLinuxFilesystemDiagnosticsMonitor } from '../../src/sandbox/linux-filesystem-diagnostics.js'
 import { createMacOSFilesystemDiagnosticsMonitor } from '../../src/sandbox/macos-filesystem-diagnostics.js'
@@ -16,7 +16,7 @@ function macStream(onIdle?: () => void) {
   const kill = () => true
   const child = Object.assign(new EventEmitter(), { stdout, kill })
   const monitor = createMacOSFilesystemDiagnosticsMonitor(
-    () => child as unknown as ChildProcess,
+    () => child as unknown as ChildProcessByStdio<null, Readable, null>,
     onIdle,
   )
   return { stdout, child, monitor }
@@ -60,7 +60,7 @@ test('macOS diagnostics attribute a split Seatbelt record to one of two identica
     ...params,
     filesystemDiagnosticTag: two.tag,
   })
-  expect(first.replaceAll(one.tag, two.tag)).toBe(second)
+  expect(first.split(one.tag).join(two.tag)).toBe(second)
   expect(first).not.toContain('CMD64_')
   expect(wrapCommandWithSandboxMacOS(params)).toContain('CMD64_')
 

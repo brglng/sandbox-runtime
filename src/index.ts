@@ -1,6 +1,10 @@
 // Library exports
 export {
   SandboxManager,
+  SandboxInitializeConflictError,
+  type WindowsProfileReadWarning,
+  type WrapWithSandboxOptions,
+  type SandboxInitializeOptions,
   createSandboxManager,
   createTrustedLinuxSandboxManager,
   type ISandboxManager,
@@ -19,6 +23,7 @@ export type {
   SandboxRuntimeConfig,
   NetworkConfig,
   FilesystemConfig,
+  FilesystemPathEntry,
   CredentialsConfig,
   CredentialFileConfig,
   CredentialEnvVarConfig,
@@ -48,6 +53,7 @@ export type {
 export type {
   FilterRequestCallback,
   RequestDecision,
+  RequestInfo,
   MutateForwardedHeaders,
 } from './sandbox/request-filter.js'
 
@@ -57,7 +63,11 @@ export {
   supportsTrustedMacOSBootstrap,
   type SandboxViolationEvent,
 } from './sandbox/macos-sandbox-utils.js'
-export { type SandboxDependencyCheck } from './sandbox/linux-sandbox-utils.js'
+export {
+  type SandboxDependencyCheck,
+  LinuxSandboxProfileError,
+  type LinuxSandboxProfileErrorCode,
+} from './sandbox/linux-sandbox-utils.js'
 export {
   supportsPrivateLinuxWorkloadEnvironment,
   supportsTrustedLinuxBootstrap,
@@ -65,47 +75,125 @@ export {
 
 // Windows install/status API
 export {
+  WindowsSandboxError,
   getSrtWinPath,
   resolveSrtWin,
+  VENDORED_SRT_WIN_EXE,
+  checkWindowsSandboxStatus,
+  checkWindowsSandboxStatusAsync,
   getWindowsWfpStatus,
+  getWindowsWfpStatusAsync,
   verifyWindowsWfpEgress,
   getWindowsSandboxUserStatus,
+  getWindowsSandboxUserStatusAsync,
   getWindowsSandboxCaCert,
   windowsTrustCa,
+  windowsTrustCaAsync,
+  ensurePersistentWindowsCa,
+  windowsStateDir,
   installWindowsSandbox,
+  installWindowsSandboxAsync,
+  checkWindowsDependenciesAsync,
   uninstallWindowsSandbox,
   windowsInstallInstructions,
   stampWindowsAcl,
   restoreWindowsAcl,
   grantWindowsAcl,
   revokeWindowsAcl,
+  revokeWindowsAclChecked,
+  grantWindowsProfileRead,
+  forgetWindowsProfileRead,
+  forgetWindowsProfileReadAsync,
+  getWindowsProfileReadStatus,
+  getWindowsProfileReadStatusAsync,
+  windowsProfileReadEnv,
+  windowsProfileExclusionConflicts,
+  windowsProfileGrantSkipReason,
+  windowsProfileGrantNotice,
+  WINDOWS_PROFILE_READ_ENV_VARS,
   expandWindowsFsPaths,
   buildGitConfigEnv,
   parseWindowsBinShell,
+  parseWindowsSandboxError,
+  isUncPath,
   DEFAULT_WINDOWS_PROXY_PORT_RANGE,
+  WINDOWS_ALLOW_LOOPBACK_EFFECT,
+  WINDOWS_LOOPBACK_PROBE_PORT,
   SRT_WIN_DISPATCH_ARG1,
 } from './sandbox/windows-sandbox-utils.js'
 export type {
+  WindowsSandboxErrorCode,
+  WindowsSandboxStatus,
   WindowsBinShell,
+  MappedDriveCwdError,
+  SeclogonDisabledError,
+  WindowsSeclogonState,
   WindowsInstallOptions,
   WindowsInstallResult,
   WindowsWfpStatus,
   WindowsAclStampOptions,
   WindowsAclGrantOptions,
   WindowsAclAceOutcome,
+  WindowsWfpProbeOutcome,
+  WindowsWfpResidual,
+  WindowsAclRevokeResult,
+  WindowsProfileGrantState,
+  WindowsProfileGrantStatus,
+  WindowsProfileGrantPath,
+  WindowsProfileGrantOptions,
+  WindowsProfileForgetResult,
+  WindowsProfileGrantResult,
+  WindowsProfileGrantItem,
+  WindowsInstallProfileGrant,
+  WindowsProfileExclusionConflict,
   WindowsWfpStatusResult,
   WindowsWfpVerifyResult,
   WindowsSandboxUserStatus,
+  WindowsPersistentCa,
   SrtWinSpawn,
 } from './sandbox/windows-sandbox-utils.js'
-export type { WindowsConfig, SrtWinConfig } from './sandbox/sandbox-config.js'
+
+// Windows MXC BaseContainer backend, named by `windows.backend`:
+// commands start through SandboxManager.spawnSandboxed().
+export type {
+  MxcProbeOutput,
+  MxcProcessHandle,
+  MxcRequest,
+  MxcSdk,
+  MxcUiCapabilities,
+  WindowsBackendSelection,
+} from './sandbox/mxc-sandbox-utils.js'
+export type {
+  CheckDependenciesOptions,
+  SandboxedProcess,
+  SpawnSandboxedOptions,
+} from './sandbox/sandbox-manager.js'
+
+// TLS-termination CA generation/validation (mitm-ca.ts). Embedders that
+// manage CA persistence themselves (rather than relying on the Windows
+// persistent-CA default) use these to generate and validate a pair.
+export {
+  generateCa,
+  validateCaPair,
+  certThumbprint,
+} from './sandbox/mitm-ca.js'
+export type { GeneratedCa, CaPairValidation } from './sandbox/mitm-ca.js'
+export type {
+  WindowsConfig,
+  SrtWinConfig,
+  GitConfig,
+} from './sandbox/sandbox-config.js'
 export {
   WindowsConfigSchema,
   SrtWinConfigSchema,
+  GitConfigSchema,
 } from './sandbox/sandbox-config.js'
 
 // Utility functions
 export { getDefaultWritePaths } from './sandbox/sandbox-utils.js'
+export { writeRootsOf } from './sandbox/path-entries.js'
+// Where the library takes a path to be: for a caller that judges paths itself.
+export { realPathOf } from './utils/real-path.js'
 
 // Platform utilities
 export { getWslVersion } from './utils/platform.js'
