@@ -186,6 +186,50 @@ async function sandboxed(
   return { stdout: result.stdout, stderr: result.stderr }
 }
 
+/** Run cleanup assertions with no outstanding wraps from other tests. */
+function testMountPointCleanup(
+  name: string,
+  skip: boolean,
+  run: () => Promise<void>,
+): void {
+  it.skipIf(skip)(
+    name,
+    async () => {
+      const selected = 'SRT_TEST_ISOLATED_MOUNT_CLEANUP'
+      const completed = `Completed mount-point cleanup assertions: ${name}`
+      if (process.env[selected] === name) {
+        await run()
+        console.log(completed)
+        return
+      }
+
+      // Cleanup waits for every wrap in the process. Test suites that only
+      // inspect generated commands can leave wraps outstanding in Bun's worker.
+      const result = spawnSync(
+        process.execPath,
+        [
+          'test',
+          import.meta.path,
+          '--test-name-pattern',
+          `${escapedForRegex(name)}$`,
+        ],
+        {
+          cwd: join(import.meta.dir, '../..'),
+          env: { ...process.env, [selected]: name },
+          encoding: 'utf8',
+          timeout: WRAP_TIMEOUT_MS,
+        },
+      )
+      const diagnostics = [result.error?.message, result.stdout, result.stderr]
+        .filter(Boolean)
+        .join('\n')
+      expect(result.status, diagnostics).toBe(0)
+      expect(result.stdout, diagnostics).toContain(completed)
+    },
+    WRAP_TIMEOUT_MS,
+  )
+}
+
 // ============================================================================
 // Deciding the reading
 // ============================================================================
@@ -1318,8 +1362,9 @@ describe.if(isLinux)(
       WRAP_TIMEOUT_MS,
     )
 
-    it.skipIf(!CAN_RUN || process.getuid?.() === 0)(
+    testMountPointCleanup(
       'takes any write deny with glob characters for the path it spells when the folder cannot be looked at',
+      !CAN_RUN || process.getuid?.() === 0,
       async () => {
         // Whether anything in the folder has the name cannot be told, so a
         // pattern is also applied like a path that is not there: the name is
@@ -1399,7 +1444,6 @@ describe.if(isLinux)(
           leftByName.map(entry => (entry === 'absent' ? '*.pem' : entry)),
         )
       },
-      WRAP_TIMEOUT_MS,
     )
   },
 )
@@ -1995,8 +2039,9 @@ describe.if(!isWindows)('an entry marked literal', () => {
     WRAP_TIMEOUT_MS,
   )
 
-  it.skipIf(!CAN_RUN)(
+  testMountPointCleanup(
     'denies a write to a path that is not there yet, in a folder that is not there yet',
+    !CAN_RUN,
     async () => {
       // An absent deny path gets a placeholder at its first missing
       // component, which is removed from the host once the command is done.
@@ -2014,7 +2059,6 @@ describe.if(!isWindows)('an entry marked literal', () => {
       SandboxManager.cleanupAfterCommand()
       expect(existsSync(folder)).toBe(false)
     },
-    WRAP_TIMEOUT_MS,
   )
 
   it.skipIf(!CAN_RUN)(
