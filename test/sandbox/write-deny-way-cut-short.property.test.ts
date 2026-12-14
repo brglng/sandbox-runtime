@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import * as fc from 'fast-check'
 import { spawnSync } from 'node:child_process'
 import {
@@ -11,6 +11,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { cleanupBwrapMountPoints } from '../../src/sandbox/linux-sandbox-utils.js'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import { bwrapCanNamespace } from '../helpers/bwrap-namespace.js'
 import { isLinux } from '../helpers/platform.js'
@@ -43,6 +44,12 @@ describe.if(isLinux && bwrapCanNamespace())(
       file: ': > "$place"',
     }
     const make = fc.constantFrom(...Object.values(MAKES))
+
+    beforeAll(() => {
+      // Earlier suites can render wraps without running them. Discard their
+      // accounting before testing normal completion of live commands here.
+      cleanupBwrapMountPoints({ force: true })
+    })
 
     afterAll(async () => {
       process.chdir(savedCwd)

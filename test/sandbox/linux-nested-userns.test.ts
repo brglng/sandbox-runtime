@@ -348,8 +348,10 @@ describe.if(isLinux)(
       const [limited, notLimited] = child.stderr.split(
         '-- limited above, not below --',
       )
+      const warning =
+        'nested user namespaces may compromise filesystem write restrictions'
       const warnings = (said?: string) =>
-        (said ?? '').split('\n').filter(l => /undo the write denies/.test(l))
+        (said ?? '').split('\n').filter(line => line.includes(warning))
       expect(warnings(limited)).toEqual([])
       expect(warnings(notLimited)).toHaveLength(1)
     })

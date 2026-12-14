@@ -4706,6 +4706,8 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
     }
   }, 60_000)
 
+  // Like the WFP lifecycle test above, these tests provision and remove a
+  // local user and filters. The runner can exceed Bun's default 5s test budget.
   it('installWindowsSandbox round-trips user + wfp under a fresh sublayer', () => {
     // The runner is admin (precondition asserted by smoke-exec.ps1),
     // so srt-win install runs without a UAC prompt and `cancelled`
@@ -4768,7 +4770,7 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
     expect(u.provisioned).toBe(false)
     expect(u.credPresent).toBe(false)
     expect(u.markerVersion).toBeUndefined()
-  })
+  }, 60_000)
 
   it('installWindowsSandbox refuses different-config without force (exit 13)', () => {
     const sl = '9e3a2fa2-5c4d-6b7f-ba0e-3f4a5b6c7d8e'
@@ -4811,7 +4813,7 @@ describe.if(isWindows)('Windows sandbox: srt-win helpers', () => {
         srtWin: TEST_SRT_WIN,
       })
     }
-  })
+  }, 60_000)
 
   it('initialize() throws when sandbox user is not provisioned', async () => {
     // After the previous uninstall, the user is absent.
