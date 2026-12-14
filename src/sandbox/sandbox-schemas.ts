@@ -91,5 +91,5 @@ export type NetworkHostPattern = {
 }
 
 export type SandboxAskCallback = (
-  params: NetworkHostPattern,
+  params: NetworkHostPattern & { signal?: AbortSignal },
 ) => Promise<boolean>

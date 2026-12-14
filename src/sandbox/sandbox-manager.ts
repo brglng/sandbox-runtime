@@ -113,12 +113,12 @@ function validateScopedSocksProxyPorts(
   network: SandboxRuntimeConfig['network'],
 ): void {
   if (
-    network.filterUnauthenticatedSocksDestination !== undefined &&
+    network.authorizeUnauthenticatedSocksRequest !== undefined &&
     (network.httpProxyPort !== undefined ||
       network.socksProxyPort !== undefined)
   ) {
     throw new Error(
-      'filterUnauthenticatedSocksDestination requires the built-in SOCKS listener and cannot be used with external HTTP or SOCKS proxy ports',
+      'authorizeUnauthenticatedSocksRequest requires the built-in SOCKS listener and cannot be used with external HTTP or SOCKS proxy ports',
     )
   }
 }
@@ -314,6 +314,7 @@ function createManager(
     port: number,
     host: string,
     sandboxAskCallback?: SandboxAskCallback,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     if (!config) {
       logForDebugging('No config available, denying network request')
@@ -366,7 +367,7 @@ function createManager(
 
     logForDebugging(`No matching config rule, asking user: ${host}:${port}`)
     try {
-      const userAllowed = await sandboxAskCallback({ host, port })
+      const userAllowed = await sandboxAskCallback({ host, port, signal })
       if (userAllowed) {
         logForDebugging(`User allowed: ${host}:${port}`)
         return true
@@ -493,10 +494,10 @@ function createManager(
     })
 
     const scopedSocksAuth =
-      config?.network.filterUnauthenticatedSocksDestination !== undefined
+      config?.network.authorizeUnauthenticatedSocksRequest !== undefined
     socksProxyServer = createSocksProxyServer({
-      filter: (port: number, host: string) =>
-        filterNetworkRequest(port, host, sandboxAskCallback),
+      filter: (port, host, signal) =>
+        filterNetworkRequest(port, host, sandboxAskCallback, signal),
       parentProxy,
       proxyAuthToken:
         !scopedSocksAuth && config?.network.allowUnauthenticatedSocksProxy
@@ -504,12 +505,9 @@ function createManager(
           : proxyAuthToken,
       // Each update replaces the config object, even if the rules are equal.
       getConfigRevision: scopedSocksAuth ? () => config : undefined,
-      filterUnauthenticatedDestination: scopedSocksAuth
-        ? (host, port) =>
-            config?.network.filterUnauthenticatedSocksDestination?.(
-              host,
-              port,
-            ) ?? false
+      authorizeUnauthenticatedRequest: scopedSocksAuth
+        ? signal =>
+            config?.network.authorizeUnauthenticatedSocksRequest?.(signal)
         : undefined,
     })
 
@@ -1880,8 +1878,8 @@ function createManager(
   function updateConfig(newConfig: SandboxRuntimeConfig): void {
     validateScopedSocksProxyPorts(newConfig.network)
     if (
-      Boolean(config?.network.filterUnauthenticatedSocksDestination) !==
-      Boolean(newConfig.network.filterUnauthenticatedSocksDestination)
+      Boolean(config?.network.authorizeUnauthenticatedSocksRequest) !==
+      Boolean(newConfig.network.authorizeUnauthenticatedSocksRequest)
     ) {
       throw new Error(
         'Changing the scoped SOCKS authentication mode requires resetting the built-in SOCKS listener',
@@ -1907,12 +1905,12 @@ function createManager(
       )
     }
     // Keep callback references outside structuredClone.
-    const { filterRequest, filterUnauthenticatedSocksDestination, ...rest } =
+    const { filterRequest, authorizeUnauthenticatedSocksRequest, ...rest } =
       newConfig.network
     config = structuredClone({ ...newConfig, network: rest })
     config.network.filterRequest = filterRequest
-    config.network.filterUnauthenticatedSocksDestination =
-      filterUnauthenticatedSocksDestination
+    config.network.authorizeUnauthenticatedSocksRequest =
+      authorizeUnauthenticatedSocksRequest
     // Re-resolve parent proxy so hot-reload picks up changes. Note: the proxy
     // servers capture `parentProxy` by value at creation, so changes here take
     // effect only on re-initialize. This keeps the state consistent for the

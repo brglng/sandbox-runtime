@@ -1,6 +1,9 @@
 import { expect, test } from 'bun:test'
 import { rejects } from 'node:assert/strict'
-import { connect, createServer } from 'node:net'
+import { once } from 'node:events'
+import { createServer as createHttpServer } from 'node:http'
+import { connect, createServer, type AddressInfo } from 'node:net'
+import type { Duplex } from 'node:stream'
 import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 
 const filesystem = { denyRead: [], allowWrite: [], denyWrite: [] }
@@ -38,7 +41,7 @@ function request(host: string, port: number): Buffer {
   ])
 }
 
-test('built-in SOCKS no-auth is destination-scoped and still uses ordinary authorization', async () => {
+test('built-in SOCKS authorizes each no-auth CONNECT once and still uses ordinary authorization', async () => {
   const manager = createSandboxManager()
   const upstream = createServer(socket => socket.end())
   await new Promise<void>(resolve => upstream.listen(0, resolve))
@@ -46,7 +49,9 @@ test('built-in SOCKS no-auth is destination-scoped and still uses ordinary autho
   if (!address || typeof address === 'string')
     throw new Error('No fixture port')
   const upstreamPort = address.port
-  const scoped: string[] = []
+  let authorized = 0
+  let rechecked = 0
+  let scopeAllowed = false
   const ordinary: string[] = []
   let revokeDuringAuthorization = false
   let scopeRevoked = false
@@ -54,12 +59,13 @@ test('built-in SOCKS no-auth is destination-scoped and still uses ordinary autho
     allowedDomains: [],
     deniedDomains: [],
     allowUnauthenticatedSocksProxy: true,
-    filterUnauthenticatedSocksDestination: (host: string) => {
-      scoped.push(host)
-      return (
-        !scopeRevoked &&
-        (host === 'localhost' || host === 'ordinary-denied.example')
-      )
+    authorizeUnauthenticatedSocksRequest: () => {
+      authorized++
+      if (!scopeAllowed) return
+      return () => {
+        rechecked++
+        return !scopeRevoked
+      }
     },
   }
   try {
@@ -83,18 +89,15 @@ test('built-in SOCKS no-auth is destination-scoped and still uses ordinary autho
     expect((await noAuthRequest('not-scoped.example')).subarray(0, 4)).toEqual(
       Buffer.from([5, 0, 5, 2]),
     )
+    scopeAllowed = true
     expect(
       (await noAuthRequest('ordinary-denied.example')).subarray(0, 4),
     ).toEqual(Buffer.from([5, 0, 5, 2]))
     expect((await noAuthRequest('localhost')).subarray(0, 4)).toEqual(
       Buffer.from([5, 0, 5, 0]),
     )
-    expect(scoped).toEqual([
-      'not-scoped.example',
-      'ordinary-denied.example',
-      'localhost',
-      'localhost',
-    ])
+    expect(authorized).toBe(3)
+    expect(rechecked).toBe(1)
     expect(ordinary).toEqual(['ordinary-denied.example', 'localhost'])
     revokeDuringAuthorization = true
     expect((await noAuthRequest('localhost')).subarray(0, 4)).toEqual(
@@ -104,7 +107,7 @@ test('built-in SOCKS no-auth is destination-scoped and still uses ordinary autho
     manager.updateConfig({
       network: {
         ...network,
-        filterUnauthenticatedSocksDestination: () => false,
+        authorizeUnauthenticatedSocksRequest: () => undefined,
       },
       filesystem,
     })
@@ -153,7 +156,7 @@ for (const proxyPort of ['httpProxyPort', 'socksProxyPort'] as const) {
       network: {
         allowedDomains: [],
         deniedDomains: [],
-        filterUnauthenticatedSocksDestination: () => true,
+        authorizeUnauthenticatedSocksRequest: () => () => true,
       },
       filesystem,
     }
@@ -201,21 +204,14 @@ for (const phase of [
       authorizationStarted()
       return pending
     }
-    let scopeChecks = 0
     const config = {
       network: {
         allowedDomains: [],
         deniedDomains: [],
         parentProxy: { noProxy: '127.0.0.1' },
-        filterUnauthenticatedSocksDestination: () => {
-          scopeChecks++
-          if (
-            (phase === 'initial scope check' && scopeChecks === 1) ||
-            (phase === 'scope recheck' && scopeChecks === 2)
-          ) {
-            return pauseAuthorization()
-          }
-          return true
+        authorizeUnauthenticatedSocksRequest: async () => {
+          if (phase === 'initial scope check') await pauseAuthorization()
+          return () => (phase === 'scope recheck' ? pauseAuthorization() : true)
         },
       },
       filesystem,
@@ -252,3 +248,177 @@ for (const phase of [
     }
   })
 }
+
+test.each(['disconnect', 'buffered EOF', 'payload overflow'] as const)(
+  'built-in SOCKS cancels pending CONNECT authorization on %s',
+  async reason => {
+    const manager = createSandboxManager()
+    const dialed = Promise.withResolvers<void>()
+    const upstream = createServer(socket => {
+      dialed.resolve()
+      socket.end()
+    })
+    const started = Promise.withResolvers<AbortSignal>()
+    let client: ReturnType<typeof connect> | undefined
+    const finish = Promise.withResolvers<boolean>()
+    let listenerSignal: AbortSignal | undefined
+    let rechecked = false
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve))
+    try {
+      const address = upstream.address()
+      if (!address || typeof address === 'string')
+        throw new Error('No fixture port')
+      await manager.initialize(
+        {
+          network: {
+            allowedDomains: [],
+            deniedDomains: [],
+            parentProxy: { noProxy: '127.0.0.1' },
+            authorizeUnauthenticatedSocksRequest: signal => {
+              listenerSignal = signal
+              return () => {
+                rechecked = true
+                return true
+              }
+            },
+          },
+          filesystem,
+        },
+        async ({ signal }) => {
+          if (!signal) throw new Error('Expected the CONNECT signal')
+          started.resolve(signal)
+          return finish.promise
+        },
+      )
+      client = connect(manager.getSocksProxyPort()!, '127.0.0.1')
+      client.on('error', () => client?.destroy())
+      client.write(Buffer.from([5, 1, 0]))
+      client.write(request('127.0.0.1', address.port))
+      const signal = await started.promise
+      expect(signal).toBe(listenerSignal)
+      switch (reason) {
+        case 'disconnect':
+          client.destroy()
+          break
+        case 'buffered EOF':
+          client.end(Buffer.from([0, 1, 255]))
+          break
+        case 'payload overflow':
+          client.write(Buffer.alloc(64 * 1024 + 1))
+          break
+      }
+      if (!signal.aborted) {
+        await once(signal, 'abort', { signal: AbortSignal.timeout(1_000) })
+      }
+      finish.resolve(true)
+      const result = await Promise.race([
+        dialed.promise.then(() => 'dialed'),
+        Bun.sleep(50).then(() => 'closed'),
+      ])
+      expect(result).toBe('closed')
+      expect(rechecked).toBe(false)
+    } finally {
+      client?.destroy()
+      finish.resolve(false)
+      await manager.reset()
+      await new Promise<void>((resolve, reject) =>
+        upstream.close(error => (error ? reject(error) : resolve())),
+      )
+    }
+  },
+)
+
+test.each(['direct', 'parent'] as const)(
+  'built-in SOCKS preserves payload order across approval and %s routing',
+  async route => {
+    const manager = createSandboxManager()
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<boolean>()
+    const received = Promise.withResolvers<Buffer>()
+    const parentConnect = Promise.withResolvers<string | undefined>()
+    const openParentTunnel = Promise.withResolvers<void>()
+    let upstreamSocket: Duplex | undefined
+    const receiveTunnel = (socket: Duplex, head?: Buffer) => {
+      upstreamSocket = socket
+      const chunks = head?.length ? [head] : []
+      socket.on('data', (chunk: Buffer) => chunks.push(chunk))
+      socket.on('end', () => received.resolve(Buffer.concat(chunks)))
+      socket.on('error', () => socket.destroy())
+    }
+    const parent = createHttpServer()
+    parent.on('connect', (req, socket, head) => {
+      receiveTunnel(socket, head)
+      parentConnect.resolve(req.url)
+      void openParentTunnel.promise.then(() => {
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      })
+    })
+    const upstream = route === 'parent' ? parent : createServer(receiveTunnel)
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve))
+    const { port } = upstream.address() as AddressInfo
+    let client: ReturnType<typeof connect> | undefined
+    try {
+      const host = route === 'parent' ? 'parent-target.example' : '127.0.0.1'
+      const destPort = route === 'parent' ? 443 : port
+      await manager.initialize(
+        {
+          network: {
+            allowedDomains: [],
+            deniedDomains: [],
+            parentProxy:
+              route === 'parent'
+                ? { https: `http://127.0.0.1:${port}`, noProxy: '' }
+                : { noProxy: '127.0.0.1' },
+            authorizeUnauthenticatedSocksRequest: () => () => true,
+          },
+          filesystem,
+        },
+        () => {
+          started.resolve()
+          return finish.promise
+        },
+      )
+      client = connect(manager.getSocksProxyPort()!, '127.0.0.1')
+      const granted = Promise.withResolvers<Buffer>()
+      const response: Buffer[] = []
+      let responseLength = 0
+      client.on('error', granted.reject)
+      client.on('data', (chunk: Buffer) => {
+        response.push(chunk)
+        responseLength += chunk.length
+        if (responseLength >= 12) granted.resolve(Buffer.concat(response))
+      })
+      const first = Buffer.from([0, 1, 255])
+      const pending = Buffer.from('during approval')
+      const dialing =
+        route === 'parent' ? Buffer.from('during CONNECT') : Buffer.alloc(0)
+      const connected = Buffer.from('after SOCKS success')
+      client.write(
+        Buffer.concat([Buffer.from([5, 1, 0]), request(host, destPort), first]),
+      )
+      await started.promise
+      expect(upstreamSocket).toBeUndefined()
+      client.write(pending)
+      finish.resolve(true)
+      if (route === 'parent') {
+        expect(await parentConnect.promise).toBe(`${host}:${destPort}`)
+        client.write(dialing)
+        openParentTunnel.resolve()
+      }
+      expect((await granted.promise).subarray(0, 4)).toEqual(
+        Buffer.from([5, 0, 5, 0]),
+      )
+      client.end(connected)
+      expect(await received.promise).toEqual(
+        Buffer.concat([first, pending, dialing, connected]),
+      )
+    } finally {
+      client?.destroy()
+      finish.resolve(false)
+      openParentTunnel.resolve()
+      await manager.reset()
+      upstreamSocket?.destroy()
+      await new Promise<void>(resolve => upstream.close(() => resolve()))
+    }
+  },
+)

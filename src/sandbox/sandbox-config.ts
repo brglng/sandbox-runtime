@@ -3,6 +3,7 @@
  * This is the main configuration interface that consumers pass to SandboxManager.initialize()
  */
 
+import type { AuthorizeUnauthenticatedSocksRequest } from './socks-proxy.js'
 import type { FilterRequestCallback } from './request-filter.js'
 
 import { isAbsolute } from 'node:path'
@@ -612,14 +613,14 @@ export const NetworkConfigSchema = z.object({
     .describe(
       'Allow unauthenticated access to the local SOCKS proxy. This enables Git-over-SSH with the built-in macOS nc, but lets other local processes use the proxy while it is running.',
     ),
-  filterUnauthenticatedSocksDestination: z
-    .custom<(host: string, port: number) => boolean | Promise<boolean>>(
+  authorizeUnauthenticatedSocksRequest: z
+    .custom<AuthorizeUnauthenticatedSocksRequest>(
       value => typeof value === 'function',
-      { message: 'filterUnauthenticatedSocksDestination must be a function' },
+      { message: 'authorizeUnauthenticatedSocksRequest must be a function' },
     )
     .optional()
     .describe(
-      'Additional destination authorization for clients using the no-authentication method on the built-in SOCKS5 listener. Ordinary network authorization still applies.',
+      'Authorize each no-auth CONNECT on the built-in SOCKS5 listener. The signal aborts on client disconnect. Return a request-scoped recheck function, or undefined to deny. The recheck runs after independent destination authorization.',
     ),
   mitmProxy: MitmProxyConfigSchema.optional().describe(
     'Optional MITM proxy configuration. Routes matching domains through an upstream proxy via Unix socket while SRT still handles allow/deny filtering.',

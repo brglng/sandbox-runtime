@@ -1,4 +1,5 @@
 import type { Socket } from 'net'
+import type { Duplex } from 'node:stream'
 import { createServer, type Socks5Server } from '@pondwader/socks5-server'
 import { logForDebugging } from '../utils/debug.js'
 import type { ResolvedParentProxy } from './parent-proxy.js'
@@ -10,8 +11,19 @@ import {
   shouldBypassParentProxy,
 } from './parent-proxy.js'
 
+const MAX_PENDING_SOCKS_PAYLOAD_BYTES = 64 * 1024
+
+type RecheckSocksRequest = () => boolean | Promise<boolean>
+export type AuthorizeUnauthenticatedSocksRequest = (
+  signal: AbortSignal,
+) => RecheckSocksRequest | undefined | Promise<RecheckSocksRequest | undefined>
+
 export interface SocksProxyServerOptions {
-  filter(port: number, host: string): Promise<boolean> | boolean
+  filter(
+    port: number,
+    host: string,
+    signal: AbortSignal,
+  ): Promise<boolean> | boolean
 
   /**
    * Optional upstream HTTP proxy. When present, SOCKS CONNECT requests are
@@ -27,10 +39,7 @@ export interface SocksProxyServerOptions {
    */
   proxyAuthToken?: string
 
-  filterUnauthenticatedDestination?: (
-    host: string,
-    port: number,
-  ) => boolean | Promise<boolean>
+  authorizeUnauthenticatedRequest?: AuthorizeUnauthenticatedSocksRequest
 
   getConfigRevision?: () => object | undefined
 }
@@ -54,7 +63,7 @@ export function createSocksProxyServer(
 ): SocksProxyWrapper {
   const socksServer = createServer()
   const noAuthServer =
-    options.proxyAuthToken && options.filterUnauthenticatedDestination
+    options.proxyAuthToken && options.authorizeUnauthenticatedRequest
       ? createServer()
       : undefined
 
@@ -70,12 +79,45 @@ export function createSocksProxyServer(
   }
 
   const { getConfigRevision } = options
+  const approvedPayloads = new WeakMap<Duplex, Buffer>()
   const validateDestination =
     (
       checkUnauthenticated: boolean,
     ): NonNullable<Socks5Server['rulesetValidator']> =>
     async (conn, accept) => {
+      const { socket } = conn
+      const controller = new AbortController()
+      const { signal } = controller
+      let payload: Buffer | undefined
+      let payloadLength = 0
+      const disconnect = () => {
+        payload = undefined
+        controller.abort()
+      }
+      const disconnected = () =>
+        signal.aborted || socket.destroyed || socket.readableEnded
+      // EOF is not emitted while unread payload remains in the paused stream.
+      // Drain it into bounded storage until the client is authorized.
+      const bufferPayload = () => {
+        if (disconnected()) return
+        const chunk = socket.read() as Buffer | null
+        if (!chunk?.length) return
+        if (chunk.length > MAX_PENDING_SOCKS_PAYLOAD_BYTES - payloadLength) {
+          disconnect()
+          socket.destroy()
+          return
+        }
+        payload ??= Buffer.allocUnsafe(MAX_PENDING_SOCKS_PAYLOAD_BYTES)
+        chunk.copy(payload, payloadLength)
+        payloadLength += chunk.length
+      }
+      socket.once('end', disconnect)
+      socket.once('error', disconnect)
+      socket.once('close', disconnect)
+      socket.on('readable', bufferPayload)
       try {
+        bufferPayload()
+        if (disconnected()) return false
         const revision = getConfigRevision?.()
         const hostname = conn.destAddress
         const port = conn.destPort
@@ -92,20 +134,20 @@ export function createSocksProxyServer(
           return false
         }
 
-        if (
-          checkUnauthenticated &&
-          options.filterUnauthenticatedDestination &&
-          (await options.filterUnauthenticatedDestination(hostname, port)) !==
-            true
-        ) {
-          return false
-        }
+        // Keep this recheck in the current CONNECT's validation frame.
+        const authorize = checkUnauthenticated
+          ? options.authorizeUnauthenticatedRequest
+          : undefined
+        const recheck = authorize ? await authorize(signal) : undefined
+        if (disconnected()) return false
+        if (authorize && typeof recheck !== 'function') return false
 
         if (getConfigRevision?.() !== revision) return false
 
         logForDebugging(`Connection request to ${hostname}:${port}`)
 
-        const allowed = await options.filter(port, hostname)
+        const allowed = await options.filter(port, hostname, signal)
+        if (disconnected()) return false
 
         if (!allowed) {
           logForDebugging(`Connection blocked to ${hostname}:${port}`, {
@@ -118,27 +160,31 @@ export function createSocksProxyServer(
 
         // Scoped policy can also change independently of the runtime config.
         // Recheck it after ordinary authorization (which can await a prompt).
-        if (
-          checkUnauthenticated &&
-          options.filterUnauthenticatedDestination &&
-          (await options.filterUnauthenticatedDestination(hostname, port)) !==
-            true
-        ) {
-          return false
-        }
-
-        if (getConfigRevision?.() !== revision) return false
+        const approved = !recheck || (await recheck()) === true
+        if (disconnected()) return false
+        if (!approved || getConfigRevision?.() !== revision) return false
 
         logForDebugging(`Connection allowed to ${hostname}:${port}`)
         // The library awaits returned booleans. Accept synchronously with the
         // final revision check so no update can intervene before dialing.
-        if (getConfigRevision) accept()
+        if (payload)
+          approvedPayloads.set(socket, payload.subarray(0, payloadLength))
+        accept()
+        // The library resumes after invoking our connection handler. Keep
+        // reads paused until the upstream is ready so no bytes flow unpiped.
+        socket.pause()
         return true
       } catch (error) {
+        if (disconnected()) return false
         logForDebugging(`Error validating connection: ${error}`, {
           level: 'error',
         })
         return false
+      } finally {
+        socket.off('readable', bufferPayload)
+        socket.off('end', disconnect)
+        socket.off('error', disconnect)
+        socket.off('close', disconnect)
       }
     }
 
@@ -149,17 +195,16 @@ export function createSocksProxyServer(
     conn,
     sendStatus,
   ) => {
+    const socket = conn.socket
+    const payload = approvedPayloads.get(socket)
+    approvedPayloads.delete(socket)
+    let upstreamRef: Socket | undefined
+    socket.on('error', () => upstreamRef?.destroy())
+    if (socket.destroyed || socket.readableEnded) return
     const host = conn.destAddress
     const port = conn.destPort
 
-    // Track client liveness so we can abort the upstream dial if they bail.
-    let clientGone = false
-    let upstreamRef: Socket | undefined
-    conn.socket.once('close', () => {
-      clientGone = true
-      upstreamRef?.destroy()
-    })
-    conn.socket.on('error', () => upstreamRef?.destroy())
+    socket.once('close', () => upstreamRef?.destroy())
 
     // SOCKS is an opaque TCP tunnel — semantically identical to HTTP
     // CONNECT — so always prefer HTTPS_PROXY if set, regardless of dest port.
@@ -175,22 +220,23 @@ export function createSocksProxyServer(
     open
       .then(upstream => {
         upstreamRef = upstream
-        upstream.on('error', () => conn.socket.destroy())
-        if (clientGone) {
+        upstream.on('error', () => socket.destroy())
+        if (socket.destroyed) {
           upstream.destroy()
           return
         }
         sendStatus('REQUEST_GRANTED')
-        upstream.pipe(conn.socket)
-        conn.socket.pipe(upstream)
-        upstream.on('close', () => conn.socket.destroy())
+        upstream.pipe(socket)
+        if (payload) upstream.write(payload)
+        socket.pipe(upstream)
+        upstream.on('close', () => socket.destroy())
       })
       .catch(err => {
         logForDebugging(
           `SOCKS connect to ${host}:${port} failed: ${(err as Error).message}`,
           { level: 'error' },
         )
-        if (!clientGone) {
+        if (!socket.destroyed) {
           try {
             sendStatus('HOST_UNREACHABLE')
           } catch {
