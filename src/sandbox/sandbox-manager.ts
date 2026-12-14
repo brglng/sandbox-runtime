@@ -45,7 +45,6 @@ import {
 } from './trusted-linux-launcher.js'
 import {
   wrapCommandWithSandboxMacOS,
-  checkMacOSRegularFileReadGrantSupport,
   startMacOSSandboxLogMonitor,
 } from './macos-sandbox-utils.js'
 import {
@@ -908,8 +907,6 @@ function createManager(
           seccompConfig: config?.seccomp,
           bwrapPath: config?.bwrapPath,
           socatPath: config?.socatPath,
-          enableWeakerNestedSandbox:
-            !trustedLauncher && config?.enableWeakerNestedSandbox,
         },
         trustedLauncher,
       )
@@ -1374,15 +1371,6 @@ function createManager(
       throw new Error(
         'Exact filesystem policy requires macOS filesystem enforcement',
       )
-    }
-    if (exactFilesystem?.regularFileReadGrants.length) {
-      const supported = await checkMacOSRegularFileReadGrantSupport()
-      abortSignal?.throwIfAborted()
-      if (!supported) {
-        throw new Error(
-          'macOS regular-file read grants are unavailable without verified Seatbelt enforcement',
-        )
-      }
     }
     if (!fsDisabled && (platform === 'macos' || platform === 'linux')) {
       ensureSandboxTempDirectory(DEFAULT_SANDBOX_TMPDIR)

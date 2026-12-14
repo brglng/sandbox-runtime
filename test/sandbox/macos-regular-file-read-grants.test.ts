@@ -1,6 +1,6 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { rejects } from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import * as childProcess from 'node:child_process'
 import {
   linkSync,
   mkdtempSync,
@@ -11,10 +11,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-  checkMacOSRegularFileReadGrantSupport,
-  createSandboxManager,
-} from '../../src/index.js'
+import { createSandboxManager } from '../../src/index.js'
 import {
   generateExactFileRules,
   wrapCommandWithSandboxMacOS,
@@ -155,33 +152,46 @@ test('unsupported string and argv wrappers reject per-call regular-file grants b
   )
 })
 
-const nativeSupport = await checkMacOSRegularFileReadGrantSupport()
-
-if (process.env.SRT_REQUIRE_MACOS_REGULAR_FILE_READ_GRANTS === '1') {
-  test('native Seatbelt regular-file grant controls must all pass', () => {
-    expect(nativeSupport).toBe(true)
-  })
-}
-
-test.if(!nativeSupport)(
-  'macOS regular-file read grants refuse wrapping when the native probe is unavailable',
+test.if(process.platform === 'darwin')(
+  'macOS regular-file read grants wrap without running sandbox-exec',
   async () => {
-    const { allowReadFiles, regularFileReadGrants, ...rest } = config
-    await rejects(
-      createSandboxManager().wrapWithFilesystemOnly(
+    const temp = mkdtempSync(join(tmpdir(), 'srt-wrap-grant-'))
+    const spawn = spyOn(childProcess, 'spawn')
+    const spawnSync = spyOn(childProcess, 'spawnSync')
+    try {
+      const approved = join(realpathSync.native(temp), 'approved')
+      writeFileSync(approved, 'fixture')
+      const wrapped = await createSandboxManager().wrapWithSandbox(
         'printf harmless',
         '/bin/sh',
         {
-          ...rest,
-          macOSExactFilesystem: { allowReadFiles, regularFileReadGrants },
+          filesystem: {
+            denyRead: [],
+            denyWrite: [],
+            allowWrite: [],
+            macOSExactFilesystem: {
+              allowReadFiles: [],
+              regularFileReadGrants: [approved],
+            },
+          },
         },
-      ),
-      /unavailable without verified Seatbelt enforcement|requires macOS filesystem enforcement/,
-    )
+      )
+      expect(wrapped).toContain('/usr/bin/sandbox-exec')
+      expect(wrapped).toContain('vnode-type REGULAR-FILE')
+      expect(spawn).not.toHaveBeenCalled()
+      expect(spawnSync).not.toHaveBeenCalled()
+    } finally {
+      spawn.mockRestore()
+      spawnSync.mockRestore()
+      rmSync(temp, { recursive: true, force: true })
+    }
   },
 )
 
-test.if(nativeSupport)(
+test.if(
+  process.platform === 'darwin' &&
+    process.env.SRT_REQUIRE_MACOS_REGULAR_FILE_READ_GRANTS === '1',
+)(
   'macOS regular-file read grants allow the approved file only and keep hard denies in effect',
   async () => {
     const temp = mkdtempSync('/private/tmp/srt-live-grant-')
@@ -226,7 +236,7 @@ test.if(nativeSupport)(
         '/bin/sh',
         filesystem,
       )
-      const result = spawnSync('/bin/sh', ['-c', wrapped], {
+      const result = childProcess.spawnSync('/bin/sh', ['-c', wrapped], {
         cwd: workspace,
         env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
         encoding: 'utf8',

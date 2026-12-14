@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import {
   mkdtempSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -15,7 +16,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
 import {
+  checkLinuxDependencies,
   cleanupBwrapMountPoints,
+  uid0SandboxError,
   wrapCommandWithSandboxLinux,
 } from '../../src/sandbox/linux-sandbox-utils.js'
 import {
@@ -43,13 +46,13 @@ const launcher: TrustedLinuxLauncher = {
   bwrapPath: '/usr/bin/bwrap',
   socatPath: '/usr/bin/socat',
   truePath: '/usr/bin/true',
+  probeIdentity: 'fixture',
   shell: '/usr/bin/dash',
   env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
   workloadEnvironment: { PATH: '/work/fixtures/bin' },
   workloadData: undefined,
   seccomp: '/package/vendor/apply-seccomp',
   writeDiagnosticsHelper: undefined,
-  probeIdentity: 'fixture',
   assertUnchanged() {},
 }
 
@@ -65,6 +68,80 @@ function wrapperArgv(wrapped: string) {
 }
 
 const fixture = { command: 'printf fixture', binShell: '/work/workload-shell' }
+
+test('trusted bubblewrap probes use the attested paths and fixed environment, even on a dependency recheck', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'srt-trusted-probe-'))
+  const bwrapPath = join(dir, 'bwrap')
+  let unchanged = true
+  const trustedLauncher: TrustedLinuxLauncher = {
+    ...launcher,
+    bwrapPath,
+    socatPath: '/bin/sh',
+    seccomp: '/bin/sh',
+    assertUnchanged() {
+      if (!unchanged) throw new Error('fixture identity changed')
+    },
+  }
+  try {
+    writeFileSync(
+      bwrapPath,
+      `#!/bin/sh
+printf '%s|%s|%s\\n' "$PATH" "$LC_ALL" "$*" >> "$0.calls"
+case "$1" in
+  --version) echo 'bubblewrap 0.9.0';;
+  --help) echo '--disable-userns';;
+esac
+`,
+      { mode: 0o755 },
+    )
+    const opts = {
+      bwrapPath: '/untrusted/bwrap',
+      socatPath: '/untrusted/socat',
+    }
+    expect(
+      uid0SandboxError({
+        euid: 0,
+        hasSetfcap: false,
+        bwrap: bwrapPath,
+        trusted: trustedLauncher,
+      }),
+    ).toBeNull()
+    for (let i = 0; i < 2; i++) {
+      expect(checkLinuxDependencies(opts, trustedLauncher)).toEqual({
+        warnings: [],
+        errors: [],
+      })
+    }
+    const wrapped = await wrapCommandWithSandboxLinux({
+      ...fixture,
+      ...opts,
+      needsNetworkRestriction: false,
+      writeConfig: { allowOnly: [], denyWithinAllow: [] },
+      allowAllUnixSockets: true,
+      trustedLauncher,
+    })
+    try {
+      const argv = wrapperArgv(wrapped)
+      expect(argv[0]).toBe(bwrapPath)
+      expect(argv).toContain('--disable-userns')
+    } finally {
+      cleanupBwrapMountPoints()
+    }
+    expect(
+      readFileSync(`${bwrapPath}.calls`, 'utf8').trim().split('\n'),
+    ).toEqual([
+      '/usr/bin:/bin|C|--unshare-user --dev-bind / / /usr/bin/true',
+      '/usr/bin:/bin|C|--version',
+      '/usr/bin:/bin|C|--help',
+    ])
+    unchanged = false
+    expect(() => checkLinuxDependencies(opts, trustedLauncher)).toThrow(
+      'fixture identity changed',
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('trusted Linux bootstrap gives both bridges only a fixed shell/env, then filters before restoring workload data', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'srt-bridge fixture-'))

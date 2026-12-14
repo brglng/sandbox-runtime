@@ -737,11 +737,9 @@ strace -f -e trace=network srt <your-command> 2>&1 | grep EPERM
 #### macOS exact regular-file read grants (library)
 
 In `filesystem.macOSExactFilesystem`, set `regularFileReadGrants: [path]`
-for approved reads at specific paths. Check that the package exports
-`checkMacOSRegularFileReadGrantSupport` and that awaiting it returns `true`
-before offering a grant. The runtime runs benign Seatbelt controls once per
-process and refuses to wrap with a nonempty list if enforcement cannot be
-verified. This capability is macOS-only.
+for approved reads at specific paths. This capability is macOS-only. The runtime
+validates the grant paths and renders the Seatbelt rules without a native
+execution preflight.
 
 Each grant opts its path into subtree read and write denial, with a literal
 exception for read data and metadata only while that path denotes a regular
@@ -860,6 +858,7 @@ Note: Custom proxy configuration is not yet supported in the new configuration f
 
 ### Security Limitations
 
+- Linux dependency checks run `bwrap --version` for a compatibility warning, and check user namespace creation with bubblewrap when running as uid 0 without `CAP_SETFCAP`. Linux wrapping may also run `bwrap --help` to check for `--disable-userns` when not using the seccomp helper. There is no private `/proc` preflight: mount failures surface at launch, and the runtime does not automatically switch to weaker isolation. On macOS, preparing a Seatbelt profile, including exact regular-file grants, does not run `sandbox-exec` to verify enforcement.
 - Network Sandboxing Limitations: The network filtering system operates by restricting the domains that processes are allowed to connect to. It does not otherwise inspect the traffic passing through the proxy and users are responsible for ensuring they only allow trusted domains in their policy.
 
 <Warning>

@@ -1,9 +1,21 @@
 import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test'
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import * as which from '../../src/utils/which.js'
 import * as seccomp from '../../src/sandbox/generate-seccomp-filter.js'
 import {
   checkLinuxDependencies,
+  cleanupBwrapMountPoints,
   getLinuxDependencyStatus,
+  uid0SandboxError,
+  wrapCommandWithSandboxLinux,
 } from '../../src/sandbox/linux-sandbox-utils.js'
 
 // Spies set up in beforeEach, torn down in afterEach. Each test overrides
@@ -11,11 +23,11 @@ import {
 // linux-sandbox-utils' own imports see the replacement.
 let whichSpy: ReturnType<typeof spyOn>
 let applySpy: ReturnType<typeof spyOn>
+let euidSpy: ReturnType<typeof spyOn>
 
 beforeEach(() => {
-  whichSpy = spyOn(which, 'whichSync').mockImplementation(
-    (bin: string) => `/usr/bin/${bin}`,
-  )
+  euidSpy = spyOn(process, 'geteuid').mockReturnValue(1000)
+  whichSpy = spyOn(which, 'whichSync').mockReturnValue('/bin/true')
   applySpy = spyOn(seccomp, 'getApplySeccompBinaryPath').mockReturnValue(
     '/path/to/apply-seccomp',
   )
@@ -24,6 +36,105 @@ beforeEach(() => {
 afterEach(() => {
   whichSpy.mockRestore()
   applySpy.mockRestore()
+  euidSpy.mockRestore()
+})
+
+function withBwrapFixture(
+  run: (bwrap: string, calls: string) => void | Promise<void>,
+) {
+  const dir = mkdtempSync(join(tmpdir(), 'srt-bwrap-probe-'))
+  const bwrap = join(dir, 'bwrap')
+  const calls = `${bwrap}.calls`
+  writeFileSync(
+    bwrap,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "$0.calls"
+case "$1" in
+  --version) echo 'bubblewrap 0.4.1';;
+  --help) echo '--disable-userns' >&2;;
+  --unshare-user) printf '\\nfixture uid map refused\\n' >&2; exit 1;;
+esac
+`,
+    { mode: 0o755 },
+  )
+  return Promise.resolve()
+    .then(() => run(bwrap, calls))
+    .finally(() => rmSync(dir, { recursive: true, force: true }))
+}
+
+describe('bubblewrap probes', () => {
+  test('dependency checks cache the version warning and do not test a private proc mount', () =>
+    withBwrapFixture((bwrap, calls) => {
+      for (let i = 0; i < 2; i++) {
+        const result = checkLinuxDependencies({ bwrapPath: bwrap })
+        expect(result.errors).toEqual([])
+        expect(result.warnings).toEqual([
+          expect.stringContaining('older than 0.5.0'),
+        ])
+      }
+      expect(readFileSync(calls, 'utf8')).toBe('--version\n')
+    }))
+
+  test('uid0SandboxError probes only uid 0 without CAP_SETFCAP and caches refusal', () =>
+    withBwrapFixture((bwrap, calls) => {
+      expect(
+        uid0SandboxError({ euid: 1000, hasSetfcap: false, bwrap }),
+      ).toBeNull()
+      expect(uid0SandboxError({ euid: 0, hasSetfcap: true, bwrap })).toBeNull()
+      for (let i = 0; i < 2; i++) {
+        expect(
+          uid0SandboxError({ euid: 0, hasSetfcap: false, bwrap }),
+        ).toContain('(bubblewrap: fixture uid map refused)')
+      }
+      expect(readFileSync(calls, 'utf8')).toBe(
+        '--unshare-user --dev-bind / / true\n',
+      )
+    }))
+
+  test('wrapping caches help only without the helper, weaker mode, or a setuid bwrap', () =>
+    withBwrapFixture(async (bwrap, calls) => {
+      const wrap = async (
+        overrides: Partial<
+          Parameters<typeof wrapCommandWithSandboxLinux>[0]
+        > = {},
+      ) => {
+        const command = await wrapCommandWithSandboxLinux({
+          command: ':',
+          binShell: '/bin/sh',
+          bwrapPath: bwrap,
+          needsNetworkRestriction: false,
+          writeConfig: { allowOnly: [], denyWithinAllow: [] },
+          ...overrides,
+        })
+        cleanupBwrapMountPoints()
+        return command
+      }
+      expect(
+        await wrap({
+          seccompConfig: { argv0: 'apply-seccomp', applyPath: '/fixture' },
+        }),
+      ).not.toContain('--disable-userns')
+      expect(
+        await wrap({
+          allowAllUnixSockets: true,
+          enableWeakerNestedSandbox: true,
+        }),
+      ).not.toContain('--disable-userns')
+      // Use a separate path so the guard is tested before any cache entry.
+      const setuid = `${bwrap}-setuid`
+      writeFileSync(setuid, readFileSync(bwrap))
+      chmodSync(setuid, 0o4755)
+      expect(
+        await wrap({ bwrapPath: setuid, allowAllUnixSockets: true }),
+      ).not.toContain('--disable-userns')
+      expect(() => readFileSync(`${setuid}.calls`)).toThrow('ENOENT')
+      for (let i = 0; i < 2; i++) {
+        const command = await wrap({ allowAllUnixSockets: true })
+        expect(command).toContain('--disable-userns')
+        expect(command).toContain('--cap-drop ALL --proc /proc')
+      }
+      expect(readFileSync(calls, 'utf8')).toBe('--help\n')
+    }))
 })
 
 describe('checkLinuxDependencies', () => {

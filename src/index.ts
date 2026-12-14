@@ -53,7 +53,6 @@ export type {
 
 // Platform-specific utilities
 export {
-  checkMacOSRegularFileReadGrantSupport,
   supportsMacOSExactFilesystem,
   supportsTrustedMacOSBootstrap,
   type SandboxViolationEvent,

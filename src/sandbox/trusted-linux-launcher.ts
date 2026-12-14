@@ -91,7 +91,7 @@ export function resolveTrustedLinuxLauncher(
   const socatPath = trustedSystemExecutable('socat')
   const truePath = trustedSystemExecutable('true')
   const shell = trustedSystemExecutable('sh')
-  const snapshot = [bwrapPath, socatPath, truePath, shell, seccomp].map(
+  const snapshot = [bwrapPath, truePath, socatPath, shell, seccomp].map(
     path => [path, executableIdentity(path)] as const,
   )
   return {
@@ -99,10 +99,7 @@ export function resolveTrustedLinuxLauncher(
     socatPath,
     truePath,
     shell,
-    probeIdentity: snapshot
-      .slice(0, 3)
-      .map(([, identity]) => identity)
-      .join('/'),
+    probeIdentity: `${snapshot[0]![1]}/${snapshot[1]![1]}`,
     assertUnchanged() {
       if (
         snapshot.some(

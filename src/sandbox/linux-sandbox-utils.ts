@@ -378,84 +378,6 @@ export type LinuxDependencyOptions = {
   seccompConfig?: SeccompConfig
   bwrapPath?: string
   socatPath?: string
-  /**
-   * When false (the default secure mode), dependency checks probe whether
-   * bwrap can mount a private /proc. This fails in unprivileged containers
-   * (e.g. Docker's default), where the fix is to enable the weaker nested
-   * sandbox. Skip the probe when the weaker mode is already requested.
-   */
-  enableWeakerNestedSandbox?: boolean
-}
-
-// Probing spawns bwrap, so cache the result per resolved binary for the
-// lifetime of the process.
-const procMountProbeCache = new Map<string, boolean>()
-const trustedProcMountProbeCache = new Map<
-  string,
-  { identity: string; ok: boolean }
->()
-
-/**
- * Probe whether bwrap can mount a private /proc with the same namespace flags
- * the secure path uses (`--unshare-user --cap-drop ALL --unshare-pid --proc
- * /proc`). Returns true when the mount succeeds. In unprivileged containers
- * this fails with "Can't mount proc on /newroot/proc: Operation not
- * permitted", which otherwise surfaces cryptically on every command.
- */
-export function canMountPrivateProc(
-  bwrapPath?: string,
-  trusted?: TrustedLinuxLauncher,
-): boolean {
-  const bwrap = trusted?.bwrapPath ?? bwrapPath ?? 'bwrap'
-  if (trusted) {
-    trusted.assertUnchanged()
-    const cached = trustedProcMountProbeCache.get(bwrap)
-    if (cached?.identity === trusted.probeIdentity) return cached.ok
-  } else {
-    const cached = procMountProbeCache.get(bwrap)
-    if (cached !== undefined) return cached
-  }
-
-  const trueBin = trusted?.truePath ?? whichSync('true') ?? '/bin/true'
-  const result = spawnSync(
-    bwrap,
-    [
-      '--ro-bind',
-      '/',
-      '/',
-      '--unshare-user',
-      '--cap-drop',
-      'ALL',
-      '--unshare-pid',
-      '--proc',
-      '/proc',
-      '--',
-      trueBin,
-    ],
-    {
-      stdio: ['ignore', 'ignore', 'pipe'],
-      timeout: 5000,
-      encoding: 'utf8',
-      env: trusted?.env,
-    },
-  )
-
-  // On spawn failure (e.g. bwrap missing) don't claim a proc-mount problem;
-  // the missing-binary check reports that separately.
-  const ok = trusted
-    ? !result.error && result.status === 0
-    : result.error !== undefined
-      ? true
-      : result.status === 0 ||
-        !/Operation not permitted|Can't mount proc/i.test(result.stderr ?? '')
-
-  if (trusted)
-    trustedProcMountProbeCache.set(bwrap, {
-      identity: trusted.probeIdentity,
-      ok,
-    })
-  else procMountProbeCache.set(bwrap, ok)
-  return ok
 }
 
 function isExecutable(p: string): boolean {
@@ -500,11 +422,13 @@ export function checkLinuxDependencies(
 
   // An explicit override is a directive, not a hint — if it doesn't exist,
   // surface that rather than silently falling back to PATH.
+  let usableBwrap: string | null = null
   if (bwrapPath) {
-    if (!isExecutable(bwrapPath))
-      errors.push(`bubblewrap (bwrap) not executable at ${bwrapPath}`)
-  } else if (whichSync('bwrap') === null) {
-    errors.push('bubblewrap (bwrap) not installed')
+    if (isExecutable(bwrapPath)) usableBwrap = bwrapPath
+    else errors.push(`bubblewrap (bwrap) not executable at ${bwrapPath}`)
+  } else {
+    usableBwrap = whichSync('bwrap')
+    if (usableBwrap === null) errors.push('bubblewrap (bwrap) not installed')
   }
 
   if (socatPath) {
@@ -523,25 +447,195 @@ export function checkLinuxDependencies(
     warnings.push('seccomp not available - unix socket access not restricted')
   }
 
-  // Secure mode mounts a private /proc (--proc /proc). In unprivileged
-  // containers that EPERMs, and every sandboxed command then fails with an
-  // opaque "bwrap: Can't mount proc on /newroot/proc". Probe once and point
-  // at the fix instead. Only when bwrap is actually present.
-  if (
-    !opts?.enableWeakerNestedSandbox &&
-    errors.length === 0 &&
-    !canMountPrivateProc(bwrapPath, trusted)
-  ) {
-    errors.push(
-      'bubblewrap cannot mount a private /proc, which is expected in ' +
-        "unprivileged containers (e.g. Docker's default). Set " +
-        '"enableWeakerNestedSandbox": true in the sandbox config to run here ' +
-        '(note: this weakens isolation), or grant the container the required ' +
-        'namespace privileges.',
-    )
+  if (usableBwrap !== null) {
+    const euid = process.geteuid?.()
+    const uid0Error = uid0SandboxError({
+      euid,
+      hasSetfcap: euid === 0 && processHasSetfcap(),
+      bwrap: usableBwrap,
+      trusted,
+    })
+    if (uid0Error !== null) errors.push(uid0Error)
+    const version = probeBwrapVersion(usableBwrap, trusted)
+    if (version !== null && isOutdatedBwrapVersion(version)) {
+      warnings.push(
+        `bubblewrap ${version} at ${usableBwrap} is older than ` +
+          `${OLDEST_FULLY_SUPPORTED_BWRAP_VERSION}: a denyRead entry or credential ` +
+          'mask naming a path that is not a regular file (a fifo, socket or device ' +
+          'node) cannot be applied on it. Everything else is unaffected',
+      )
+    }
   }
 
   return { warnings, errors }
+}
+
+const CAP_SETFCAP = 31n
+const CAP_SETFCAP_MISSING_MESSAGE =
+  "running as uid 0 without CAP_SETFCAP in this process's capability bounding set - on " +
+  'kernels that enforce the CAP_SETFCAP requirement for mapping uid 0 into a user namespace ' +
+  '(Linux 5.12 and distribution backports) every sandboxed command fails while writing a uid ' +
+  'map ("Operation not permitted"). Grant CAP_SETFCAP to this process, or run as a non-root user'
+
+let boundingCapabilities: bigint | undefined
+let capabilityReadFailureLogged = false
+
+function processHasSetfcap(): boolean {
+  if (boundingCapabilities === undefined) {
+    let failure = 'has no CapBnd or CapInh line'
+    try {
+      const status = fs.readFileSync('/proc/self/status', 'utf8')
+      // execve as uid 0 derives the new permitted set from these two sets.
+      const bounding = status.match(/^CapBnd:\s*([0-9a-fA-F]+)\s*$/m)
+      const inheritable = status.match(/^CapInh:\s*([0-9a-fA-F]+)\s*$/m)
+      if (bounding && inheritable) {
+        boundingCapabilities =
+          BigInt(`0x${bounding[1]}`) | BigInt(`0x${inheritable[1]}`)
+      }
+    } catch (e) {
+      failure = `could not be read (${String(e)})`
+    }
+    if (boundingCapabilities === undefined) {
+      if (!capabilityReadFailureLogged) {
+        capabilityReadFailureLogged = true
+        logForDebugging(
+          `[Sandbox Linux] /proc/self/status ${failure} - assuming this process holds no capabilities`,
+          { level: 'warn' },
+        )
+      }
+      return false
+    }
+  }
+  return ((boundingCapabilities >> CAP_SETFCAP) & 1n) === 1n
+}
+
+function bwrapProbeCacheKey(
+  bwrap: string,
+  trusted?: TrustedLinuxLauncher,
+): string {
+  // Never reuse a PATH/override result for an attested executable. Recheck
+  // the snapshot even on a cache hit and after any asynchronous wrap work.
+  trusted?.assertUnchanged()
+  return trusted ? `${bwrap}\0${trusted.probeIdentity}` : bwrap
+}
+
+// The version only controls a warning. Cache even an unavailable answer.
+const OLDEST_FULLY_SUPPORTED_BWRAP_VERSION = '0.5.0'
+const bwrapVersions = new Map<string, string | null>()
+
+function probeBwrapVersion(
+  bwrap: string,
+  trusted?: TrustedLinuxLauncher,
+): string | null {
+  const key = bwrapProbeCacheKey(bwrap, trusted)
+  const cached = bwrapVersions.get(key)
+  if (cached !== undefined) return cached
+  const probe = spawnSync(bwrap, ['--version'], {
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    encoding: 'utf8',
+    env: trusted?.env,
+  })
+  const version =
+    probe.error === undefined && probe.status === 0
+      ? (/\d+(?:\.\d+)*/.exec(probe.stdout ?? '')?.[0] ?? null)
+      : null
+  bwrapVersions.set(key, version)
+  return version
+}
+
+function isOutdatedBwrapVersion(version: string): boolean {
+  const actual = version.split('.').map(Number)
+  const minimum = OLDEST_FULLY_SUPPORTED_BWRAP_VERSION.split('.').map(Number)
+  for (let i = 0; i < Math.max(actual.length, minimum.length); i++) {
+    const difference = (actual[i] ?? 0) - (minimum[i] ?? 0)
+    if (difference !== 0) return difference < 0
+  }
+  return false
+}
+
+export function uid0SandboxError({
+  euid,
+  hasSetfcap,
+  bwrap,
+  trusted,
+}: {
+  euid: number | undefined
+  hasSetfcap: boolean
+  bwrap: string
+  trusted?: TrustedLinuxLauncher
+}): string | null {
+  if (euid !== 0 || hasSetfcap) return null
+  const refusal = probeUid0UserNamespace(bwrap, trusted)
+  if (refusal === null) return null
+  return refusal
+    ? `${CAP_SETFCAP_MISSING_MESSAGE} (bubblewrap: ${refusal})`
+    : CAP_SETFCAP_MISSING_MESSAGE
+}
+
+const uid0UserNamespaceProbes = new Map<string, string | null>()
+
+function probeUid0UserNamespace(
+  bwrap: string,
+  trusted?: TrustedLinuxLauncher,
+): string | null {
+  const key = bwrapProbeCacheKey(bwrap, trusted)
+  const cached = uid0UserNamespaceProbes.get(key)
+  if (cached !== undefined) return cached
+
+  // Confirm kernel behavior before rejecting uid 0 without CAP_SETFCAP.
+  // This checks user namespace creation only, not private /proc mounting.
+  const probe = spawnSync(
+    bwrap,
+    ['--unshare-user', '--dev-bind', '/', '/', trusted?.truePath ?? 'true'],
+    {
+      timeout: 5000,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      encoding: 'utf8',
+      env: trusted?.env,
+    },
+  )
+  const refusal =
+    probe.error === undefined && probe.status === 0
+      ? null
+      : ((probe.stderr ?? '')
+          .split('\n')
+          .map(line => line.trim())
+          .find(line => line.length > 0)
+          ?.slice(0, 200) ?? '')
+  uid0UserNamespaceProbes.set(key, refusal)
+  return refusal
+}
+
+const disableUsernsProbes = new Map<string, boolean>()
+let noUsernsLimitLogged = false
+
+function bwrapCanDisableUserns(
+  bwrap: string,
+  trusted?: TrustedLinuxLauncher,
+): boolean {
+  const key = bwrapProbeCacheKey(bwrap, trusted)
+  const cached = disableUsernsProbes.get(key)
+  if (cached !== undefined) return cached
+  let can = false
+  try {
+    // Setuid bubblewrap refuses the option even when it lists it.
+    if ((fs.statSync(bwrap).mode & 0o4000) === 0) {
+      const help = spawnSync(bwrap, ['--help'], {
+        timeout: 5000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        env: trusted?.env,
+      })
+      const text = `${help.stdout ?? ''}${help.stderr ?? ''}`
+      if (help.error !== undefined || text.trim() === '') return false
+      can = text.includes('--disable-userns')
+    }
+  } catch {
+    return false
+  }
+  disableUsernsProbes.set(key, can)
+  return can
 }
 
 /**
@@ -1760,6 +1854,25 @@ export async function wrapCommandWithSandboxLinux(
       // /proc/self/setgroups and uid_map. Without --proc above, the
       // --ro-bind / / leaves /proc read-only and those writes EROFS.
       bwrapArgs.push('--unshare-user', '--bind', '/proc', '/proc')
+    }
+
+    // The helper creates its own user namespace. In weaker nested mode,
+    // bubblewrap cannot disable user namespaces on a read-only /proc/sys.
+    if (!applySeccompPrefix) {
+      const bwrap = enableWeakerNestedSandbox
+        ? null
+        : (trustedLauncher?.bwrapPath ?? bwrapPath ?? whichSync('bwrap'))
+      if (bwrap !== null && bwrapCanDisableUserns(bwrap, trustedLauncher)) {
+        bwrapArgs.push('--disable-userns')
+      } else if (!noUsernsLimitLogged) {
+        noUsernsLimitLogged = true
+        logForDebugging(
+          '[Sandbox Linux] no seccomp helper in use, and bubblewrap cannot disable user namespaces ' +
+            '(needs 0.8.0 or later, not setuid, and no enableWeakerNestedSandbox) - ' +
+            'nested user namespaces may compromise filesystem write restrictions',
+          { level: 'warn' },
+        )
+      }
     }
 
     // apply-seccomp obtains CAP_SYS_ADMIN for its nested PID+mount unshare
