@@ -76,6 +76,11 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
     rmSync(BASE, { recursive: true, force: true })
   })
 
+  const gitWriteDenies = (repo: string) => [
+    join(repo, '.git/config'),
+    join(repo, '.git/hooks'),
+  ]
+
   async function wrap(
     filesystem: {
       allowWrite?: string[]
@@ -85,8 +90,6 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
     } = {},
     command = 'echo ok',
   ): Promise<string> {
-    // Mandatory denies (.git/config, .git/hooks, dotfiles) are relative to
-    // process.cwd(); the project is the sandbox's cwd like a real session.
     process.chdir(PROJECT)
     return wrapCommandWithSandboxLinux({
       command,
@@ -1464,7 +1467,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       mkTree(PROJECT, { '.git': { hooks: {}, config: '[core]\n' } })
 
       const command = await wrap(
-        {},
+        { denyWrite: gitWriteDenies(PROJECT) },
         `cd ${PROJECT} && mv .git .git-moved && mkdir .git && echo planted > .git/config`,
       )
       const result = run(command)
@@ -1483,7 +1486,10 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
     const gitDir = join(PROJECT, '.git')
     const top = `/${BASE.split('/')[1]}`
 
-    const command = await wrap({ allowWrite: ['/'] })
+    const command = await wrap({
+      allowWrite: ['/'],
+      denyWrite: gitWriteDenies(PROJECT),
+    })
 
     // Pins beneath the root's own recursive bind would be buried by it, so
     // they go after the allow binds; the cover over them is what keeps them
@@ -1545,7 +1551,10 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
     mkTree(PROJECT, { '.git': { hooks: {}, config: '[core]\n' } })
     const top = `/${BASE.split('/')[1]}`
 
-    const command = await wrap({ allowWrite: [top] })
+    const command = await wrap({
+      allowWrite: [top],
+      denyWrite: gitWriteDenies(PROJECT),
+    })
 
     const gitDir = join(PROJECT, '.git')
     expect(countMounts(command, '--ro-bind', gitDir, gitDir)).toBe(1)
@@ -1568,7 +1577,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
 
       const result = run(
         await wrap(
-          { allowWrite: ['/'] },
+          { allowWrite: ['/'], denyWrite: gitWriteDenies(PROJECT) },
           nodeProbe([
             [
               'within',
@@ -1622,7 +1631,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
 
       const result = run(
         await wrap(
-          { allowWrite: ['/'] },
+          { allowWrite: ['/'], denyWrite: gitWriteDenies(PROJECT) },
           nodeProbe([
             [
               'moveGit',
@@ -1667,7 +1676,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
 
       const result = run(
         await wrap(
-          { allowWrite: ['/'] },
+          { allowWrite: ['/'], denyWrite: gitWriteDenies(PROJECT) },
           `cd ${PROJECT} && python3 -c "import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True); r = libc.renameat2(-100, b'.git', -100, b'exch', 2); print('exchange=' + ('OK' if r == 0 else str(ctypes.get_errno())))"; echo ${PROBE_DONE}`,
         ),
       )
@@ -1695,7 +1704,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
 
       const result = run(
         await wrap(
-          { allowWrite: ['/'] },
+          { allowWrite: ['/'], denyWrite: gitWriteDenies(PROJECT) },
           `cd ${PROJECT} && git add index.js && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m init && echo ${PROBE_DONE}`,
         ),
       )
@@ -1713,7 +1722,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       mkTree(PROJECT, { '.git': { hooks: {}, config: '[core]\n' } })
 
       const command = await wrap(
-        { allowWrite: ['/'] },
+        { allowWrite: ['/'], denyWrite: gitWriteDenies(PROJECT) },
         `cd ${PROJECT} && echo work > newfile.txt && (mv .git .git-moved && mkdir .git && echo planted > .git/config) 2>&1; echo DONE`,
       )
       const result = run(command)
@@ -1735,7 +1744,10 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       mkTree(PROJECT, { '.git': { hooks: {}, config: '[core]\n' } })
 
       const result = run(
-        await wrap({}, `cd ${PROJECT} && rmdir .git; echo ${PROBE_DONE}`),
+        await wrap(
+          { denyWrite: gitWriteDenies(PROJECT) },
+          `cd ${PROJECT} && rmdir .git; echo ${PROBE_DONE}`,
+        ),
       )
 
       expect(result.stdout ?? '').toContain(PROBE_DONE)
@@ -1760,7 +1772,10 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
         await wrapCommandWithSandboxLinux({
           command: `cd ${PROJECT} && mv .git .git-moved 2>&1; echo ${PROBE_DONE}`,
           needsNetworkRestriction: false,
-          writeConfig: { allowOnly: [PROJECT], denyWithinAllow: [] },
+          writeConfig: {
+            allowOnly: [PROJECT],
+            denyWithinAllow: gitWriteDenies(PROJECT),
+          },
         }),
       )
 
@@ -1782,7 +1797,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       // renameat2(RENAME_EXCHANGE) must fail EBUSY (errno 16): the probe
       // exits 0 only in that case.
       const command = await wrap(
-        {},
+        { denyWrite: gitWriteDenies(PROJECT) },
         `cd ${PROJECT} && python3 -c "import ctypes, os, sys; libc = ctypes.CDLL(None, use_errno=True); r = libc.renameat2(-100, b'.git', -100, b'exch', 2); sys.exit(0 if r != 0 and ctypes.get_errno() == 16 else 1)"`,
       )
 
@@ -1800,7 +1815,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       })
 
       const command = await wrap(
-        {},
+        { denyWrite: gitWriteDenies(PROJECT) },
         `cd ${PROJECT} && echo idx > .git/index && mkdir .git/objects && echo n > newfile.txt && mv sub sub-renamed && echo ALL_OK`,
       )
       const result = run(command)
@@ -1811,7 +1826,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       expect(existsSync(join(PROJECT, 'sub-renamed'))).toBe(true)
 
       const straddle = await wrap(
-        {},
+        { denyWrite: gitWriteDenies(PROJECT) },
         `cd ${PROJECT} && ${process.execPath} -e "require('fs').renameSync('README.md', '.git/README.md')" && echo STRADDLE_OK`,
       )
       expect(run(straddle).stdout).toContain('STRADDLE_OK')
@@ -1823,8 +1838,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
   it.if(BWRAP_CAN_NAMESPACE && Bun.which('git') !== null)(
     'lets git and cross-directory renames work in a nested repo whose ancestors are pinned',
     async () => {
-      // app is a nested repo at depth 1: app/.git/config and hooks are
-      // mandatory denies found by the depth scan, so app and app/.git are
+      // Explicit denies cover app/.git/config and hooks, so app and app/.git are
       // pinned.
       mkTree(PROJECT, {
         app: {
@@ -1843,9 +1857,8 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       )
       expect(gitInit.status).toBe(0)
 
-      const command = await wrap({
-        denyWrite: [join(appDir, '.git/config'), join(appDir, '.git/hooks')],
-      })
+      const filesystem = { denyWrite: gitWriteDenies(appDir) }
+      const command = await wrap(filesystem)
       expect(command).toContain(`--ro-bind ${appDir} ${appDir}`)
       expect(command).toContain(
         `--ro-bind ${join(appDir, '.git')} ${join(appDir, '.git')}`,
@@ -1856,7 +1869,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       const staged = join(appDir, 'node_modules', '.staging', 'left-pad-abc')
       const final = join(appDir, 'node_modules', 'left-pad')
       const npmLike = await wrap(
-        {},
+        filesystem,
         `${process.execPath} -e "require('fs').renameSync('${staged}', '${final}')" && echo RENAME_OK`,
       )
       const npmResult = run(npmLike)
@@ -1867,7 +1880,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       // PROJECT and back) sees no mount boundary: it succeeds without a
       // copy fallback in either direction.
       const straddle = await wrap(
-        {},
+        filesystem,
         `cd ${appDir} && ${process.execPath} -e "try { require('fs').renameSync('notes.txt', '../notes.txt'); console.log('NO_ERROR') } catch (e) { console.log('CODE=' + e.code) }" && mv ../notes.txt ./notes-back.txt && echo MV_OK`,
       )
       const straddleResult = run(straddle)
@@ -1880,7 +1893,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
       // git's ordinary object/index/ref writes, including its atomic
       // rename-into-place of lockfiles within .git, work.
       const gitWork = await wrap(
-        {},
+        filesystem,
         `cd ${appDir} && git add index.js && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m init && git log --oneline | wc -l && echo GIT_OK`,
       )
       const gitResult = run(gitWork)
@@ -1901,7 +1914,7 @@ describe.if(isLinux)('Linux sandbox — denyWrite ancestor pinning', () => {
     return {
       topDir,
       gitDir: join(topDir, '.git'),
-      filesystem: { denyRead: [topDir] },
+      filesystem: { denyRead: [topDir], denyWrite: gitWriteDenies(topDir) },
     }
   }
 

@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expandReadDenyGlobLinux } from '../../src/sandbox/read-deny-glob.js'
 import { expandGlobPattern } from '../../src/sandbox/sandbox-utils.js'
-import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
+import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import {
   wrapCommandWithSandboxLinux,
   cleanupBwrapMountPoints,
@@ -2117,19 +2117,16 @@ describe.if(isLinux)('expandReadDenyGlobLinux (filesystem)', () => {
     // The trailing slash is stripped before the collapse compares, so the
     // carve-out still keeps the file's own mask beneath the build tmpfs.
     const carveOut = join(ROOT, 'pkg', 'a', 'build', 'public')
+    const manager = createSandboxManager()
     try {
-      const wrapped = await SandboxManager.wrapWithSandbox(
-        'echo hello',
-        undefined,
-        {
-          filesystem: {
-            denyRead: [join(ROOT, '**/build/**')],
-            allowRead: [carveOut + '/'],
-            allowWrite: [],
-            denyWrite: [],
-          },
+      const wrapped = await manager.wrapWithSandbox('echo hello', undefined, {
+        filesystem: {
+          denyRead: [join(ROOT, '**/build/**')],
+          allowRead: [carveOut + '/'],
+          allowWrite: [],
+          denyWrite: [],
         },
-      )
+      })
 
       expect(
         countMounts(wrapped, '--tmpfs', join(ROOT, 'pkg', 'a', 'build')),
@@ -2141,7 +2138,7 @@ describe.if(isLinux)('expandReadDenyGlobLinux (filesystem)', () => {
         `--ro-bind /dev/null ${join(ROOT, 'pkg', 'b', 'build')}/`,
       )
     } finally {
-      await SandboxManager.reset()
+      await manager.reset()
     }
   })
 
@@ -2284,18 +2281,15 @@ describe.if(isLinux)('expandReadDenyGlobLinux (filesystem)', () => {
 
   it('reaches bwrap as directory tmpfs mounts, and a non-glob deny is untouched', async () => {
     const literalFile = join(ROOT, 'pkg', 'a', 'index.ts')
+    const manager = createSandboxManager()
     try {
-      const wrapped = await SandboxManager.wrapWithSandbox(
-        'echo hello',
-        undefined,
-        {
-          filesystem: {
-            denyRead: [join(ROOT, '**/build/**'), literalFile],
-            allowWrite: [],
-            denyWrite: [],
-          },
+      const wrapped = await manager.wrapWithSandbox('echo hello', undefined, {
+        filesystem: {
+          denyRead: [join(ROOT, '**/build/**'), literalFile],
+          allowWrite: [],
+          denyWrite: [],
         },
-      )
+      })
 
       for (const pkg of PKGS) {
         expect(
@@ -2309,7 +2303,7 @@ describe.if(isLinux)('expandReadDenyGlobLinux (filesystem)', () => {
       }
       expect(wrapped).toContain(`--ro-bind /dev/null ${literalFile}`)
     } finally {
-      await SandboxManager.reset()
+      await manager.reset()
     }
   })
 
@@ -2318,8 +2312,9 @@ describe.if(isLinux)('expandReadDenyGlobLinux (filesystem)', () => {
     // an empty tmpfs over a part of the write root, and what the command
     // writes there would be lost.
     const absent = join(ROOT, 'absent')
+    const manager = createSandboxManager()
     const wrap = (denyRead: string[]): Promise<string> =>
-      SandboxManager.wrapWithSandbox('echo hello', undefined, {
+      manager.wrapWithSandbox('echo hello', undefined, {
         filesystem: { denyRead, allowWrite: [ROOT], denyWrite: [] },
       })
     const readdirSync = fs.readdirSync
@@ -2340,7 +2335,7 @@ describe.if(isLinux)('expandReadDenyGlobLinux (filesystem)', () => {
       expect(wrapped).toBe(await wrap([]))
     } finally {
       spy.mockRestore()
-      await SandboxManager.reset()
+      await manager.reset()
       rmSync(absent, { recursive: true, force: true })
     }
   })

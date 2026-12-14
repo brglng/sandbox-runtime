@@ -369,7 +369,7 @@ d('the write configuration the manager hands the monitor', () => {
     await SandboxManager.reset()
   })
 
-  it('classifies a ~ allow, a ~ deny and a built-in deny the way bwrap does', async () => {
+  it('classifies a ~ allow, two ~ denies the way bwrap does', async () => {
     let handedOver: LinuxViolationMonitorOptions | undefined
     const spy = spyOn(
       linuxViolationMonitorModule,
@@ -392,7 +392,7 @@ d('the write configuration the manager hands the monitor', () => {
           filesystem: {
             denyRead: [],
             allowWrite: [`~/${NAME}`, `~/${NAME}/g/*`],
-            denyWrite: [`~/${NAME}/secrets`],
+            denyWrite: [`~/${NAME}/secrets`, `~/${NAME}/.git/hooks`],
           },
         },
         undefined,

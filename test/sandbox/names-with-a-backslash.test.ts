@@ -199,11 +199,16 @@ describe.if(canRun)('a rule on a name that holds a backslash', () => {
     process.chdir(join(root, 'pro\\ject'))
 
     expect(
-      await reach({ filesystem: { allowWrite: [root] } }, 'append', [
-        'pro\\ject/.bashrc',
-        'pro\\ject/plain',
-        'pro/ject/.bashrc',
-      ]),
+      await reach(
+        {
+          filesystem: {
+            allowWrite: [root],
+            denyWrite: [join(root, 'pro\\ject/.bashrc')],
+          },
+        },
+        'append',
+        ['pro\\ject/.bashrc', 'pro\\ject/plain', 'pro/ject/.bashrc'],
+      ),
     ).toEqual(['pro\\ject/plain', 'pro/ject/.bashrc'])
   }, 60_000)
 
@@ -211,11 +216,16 @@ describe.if(canRun)('a rule on a name that holds a backslash', () => {
     process.chdir(root)
 
     expect(
-      await reach({ filesystem: { allowWrite: [root] } }, 'append', [
-        'c\\d/.bashrc',
-        'c\\d/plain',
-        'c/d/.bashrc',
-      ]),
+      await reach(
+        {
+          filesystem: {
+            allowWrite: [root],
+            denyWrite: [join(root, 'c\\d/.bashrc'), join(root, 'c/d/.bashrc')],
+          },
+        },
+        'append',
+        ['c\\d/.bashrc', 'c\\d/plain', 'c/d/.bashrc'],
+      ),
     ).toEqual(['c\\d/plain'])
   }, 60_000)
 

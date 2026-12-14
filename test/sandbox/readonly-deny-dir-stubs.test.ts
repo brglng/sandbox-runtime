@@ -599,7 +599,7 @@ describe.if(isLinux)('Deny stubs under a read-only denied directory', () => {
       const writable = await wrapCommandWithSandboxLinux({
         command: probe,
         needsNetworkRestriction: false,
-        writeConfig: { allowOnly: ['/'], denyWithinAllow: [] },
+        writeConfig: { allowOnly: ['/'], denyWithinAllow: [dotfile] },
       })
       expect(writable).toContain(`--ro-bind /dev/null ${dotfile}`)
       const ran = spawnSync(writable, {

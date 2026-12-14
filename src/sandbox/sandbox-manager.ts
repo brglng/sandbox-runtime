@@ -4158,13 +4158,8 @@ function createManager(
         socksBridgeProcess,
       } = managerContext.linuxBridge
 
-      // Kill both bridges and wait for them to exit
-      await Promise.all([
-        killBridgeProcess(httpBridgeProcess, 'HTTP'),
-        killBridgeProcess(socksBridgeProcess, 'SOCKS'),
-      ])
-
-      // Clean up sockets
+      // Unlink the listening sockets before the first await: the exit
+      // handler runs synchronously and cannot wait for bridge termination.
       if (httpSocketPath) {
         try {
           fs.rmSync(httpSocketPath, { force: true })
@@ -4186,6 +4181,12 @@ function createManager(
           })
         }
       }
+
+      // Kill both bridges and wait for them to exit
+      await Promise.all([
+        killBridgeProcess(httpBridgeProcess, 'HTTP'),
+        killBridgeProcess(socksBridgeProcess, 'SOCKS'),
+      ])
     }
 
     // Close servers in parallel (only if they exist, i.e., were started by us)

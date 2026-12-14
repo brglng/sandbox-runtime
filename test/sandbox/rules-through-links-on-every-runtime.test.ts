@@ -438,13 +438,13 @@ describe.if(isLinux && canRun).each(RUNTIMES)(
       60_000,
     )
 
-    it('leaves the rest of the project to a command where a built-in deny is a link to what is not built yet', () => {
+    it('leaves the rest of the project to a command where an explicit deny is a link to what is not built yet', () => {
       symlinkSync('build/vscode', join(root, '.vscode'))
 
       expect(
         reach(
           argv,
-          denyWrite(join(root, 'not-there')),
+          denyWrite(join(root, '.vscode')),
           'append',
           ['.vscode/settings.json', 'build/vscode/settings.json', 'here/file'],
           true,

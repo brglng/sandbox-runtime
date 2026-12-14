@@ -17,7 +17,7 @@ import {
   wrapCommandWithSandboxLinux,
   cleanupBwrapMountPoints,
 } from '../../src/sandbox/linux-sandbox-utils.js'
-import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
+import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import { isAtOrUnder } from '../../src/sandbox/sandbox-utils.js'
 import { isLinux } from '../helpers/platform.js'
 import { countMounts, lastMountAt, mountsOf } from '../helpers/bwrap-argv.js'
@@ -1336,32 +1336,37 @@ describe.if(isLinux)('Deny binds under a read-only denied directory', () => {
         ['second', [false, true]],
       ])('plans each command on its own, there %s', async (_name, commands) => {
         const absent = join(SUB, '.secret')
-        for (const covered of commands) {
-          rmSync(join(SUB, 'new'), { force: true })
+        const manager = createSandboxManager()
+        try {
+          for (const covered of commands) {
+            rmSync(join(SUB, 'new'), { force: true })
 
-          const command = await SandboxManager.wrapWithSandbox(
-            `echo BOOTED; echo x > ${absent}; echo x > ${join(SUB, 'new')}`,
-            undefined,
-            {
-              filesystem: {
-                denyRead: [],
-                allowWrite: [SUB],
-                denyWrite: covered ? [PROJ, absent] : [absent],
+            const command = await manager.wrapWithSandbox(
+              `echo BOOTED; echo x > ${absent}; echo x > ${join(SUB, 'new')}`,
+              undefined,
+              {
+                filesystem: {
+                  denyRead: [],
+                  allowWrite: [SUB],
+                  denyWrite: covered ? [PROJ, absent] : [absent],
+                },
               },
-            },
-          )
-          expect(countMounts(command, '--ro-bind', '/dev/null', absent)).toBe(
-            covered ? 0 : 1,
-          )
-          expect(run(command).stdout).toContain('BOOTED')
+            )
+            expect(countMounts(command, '--ro-bind', '/dev/null', absent)).toBe(
+              covered ? 0 : 1,
+            )
+            expect(run(command).stdout).toContain('BOOTED')
 
-          // A mount point stays on the host until the clean-up, empty.
-          expect(readdirSync(SUB).sort()).toEqual(
-            covered ? ['settings.json'] : ['.secret', 'new', 'settings.json'],
-          )
-          if (!covered) expect(readFileSync(absent, 'utf8')).toBe('')
-          SandboxManager.cleanupAfterCommand()
-          expect(existsSync(absent)).toBe(false)
+            // A mount point stays on the host until the clean-up, empty.
+            expect(readdirSync(SUB).sort()).toEqual(
+              covered ? ['settings.json'] : ['.secret', 'new', 'settings.json'],
+            )
+            if (!covered) expect(readFileSync(absent, 'utf8')).toBe('')
+            manager.cleanupAfterCommand()
+            expect(existsSync(absent)).toBe(false)
+          }
+        } finally {
+          await manager.reset()
         }
       })
     })

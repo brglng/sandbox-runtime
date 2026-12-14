@@ -117,15 +117,19 @@ describe.if(isLinux)('A file above a write deny', () => {
 
     it('a .git that is a file stays one', async () => {
       writeFileSync(join(area, '.git'), POINTER)
-      expect(await run(REPLACE('.git'))).toBe(REFUSED)
+      expect(await run(REPLACE('.git'), [join(area, '.git/hooks')])).toBe(
+        REFUSED,
+      )
       expect(readFileSync(join(area, '.git'), 'utf8')).toBe(POINTER)
     })
 
     it('a command beside it runs, and writes what it may', async () => {
       writeFileSync(join(area, '.git'), POINTER)
-      expect(await run('cat .git; echo mine > new; cat new')).toBe(
-        `${POINTER}mine`,
-      )
+      expect(
+        await run('cat .git; echo mine > new; cat new', [
+          join(area, '.git/hooks'),
+        ]),
+      ).toBe(`${POINTER}mine`)
     })
 
     it('a configured deny below a file: the file stays', async () => {
@@ -150,13 +154,13 @@ describe.if(isLinux)('A file above a write deny', () => {
     it('a protected name that leads through a file: the file stays', async () => {
       writeFileSync(join(area, 'f'), 'mine')
       symlinkSync('f/x', join(area, '.bashrc'))
-      expect(await run(REPLACE('f'))).toBe(REFUSED)
+      expect(await run(REPLACE('f'), [join(area, '.bashrc')])).toBe(REFUSED)
       expect(readFileSync(join(area, 'f'), 'utf8')).toBe('mine')
     })
 
     // An empty one looks like a mount point bubblewrap has made.
     it.each([
-      ['.git', POINTER, []],
+      ['.git', POINTER, ['.git/hooks']],
       ['f', 'mine', ['f/x']],
       ['f', '', ['f/x']],
     ])(

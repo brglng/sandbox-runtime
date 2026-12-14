@@ -17,7 +17,7 @@ import {
   cleanupBwrapMountPoints,
   wrapCommandWithSandboxLinux,
 } from '../../src/sandbox/linux-sandbox-utils.js'
-import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
+import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
 import { getApplySeccompBinaryPath } from '../../src/sandbox/generate-seccomp-filter.js'
 import { whichSync } from '../../src/utils/which.js'
@@ -150,7 +150,10 @@ describe.if(isLinux)(
         command,
         needsNetworkRestriction: false,
         readConfig: { denyOnly: [], allowWithinDeny: [] },
-        writeConfig: { allowOnly: [PROJECT], denyWithinAllow: [] },
+        writeConfig: {
+          allowOnly: [PROJECT],
+          denyWithinAllow: [join(PROJECT, '.git/config')],
+        },
         ...options,
       })
     }
@@ -388,19 +391,18 @@ describe.if(isLinux)(
           filesystem: { denyRead: [], allowWrite: [PROJECT], denyWrite: [] },
           allowNestedUserNamespaces,
         })
-        const before = SandboxManager.getConfig()
+        const manager = createSandboxManager()
         try {
-          SandboxManager.updateConfig(configured(true))
-          expect(await SandboxManager.wrapWithSandbox('true')).toContain(
+          await manager.initialize(configured(true))
+          expect(await manager.wrapWithSandbox('true')).toContain(
             `SRT_ALLOW_NESTED_USERNS=1 ${APPLY_SECCOMP}`,
           )
-          SandboxManager.updateConfig(configured())
-          expect(await SandboxManager.wrapWithSandbox('true')).toContain(
+          manager.updateConfig(configured())
+          expect(await manager.wrapWithSandbox('true')).toContain(
             `SRT_ALLOW_NESTED_USERNS=0 ${APPLY_SECCOMP}`,
           )
         } finally {
-          // The configuration outlives a reset, and the next file's tests.
-          SandboxManager.updateConfig(before ?? configured())
+          await manager.reset()
         }
       },
     )
@@ -415,12 +417,13 @@ describe.if(isLinux)(
           filesystem: { denyRead: [], allowWrite: [PROJECT], denyWrite: [] },
           allowNestedUserNamespaces,
         })
+        const manager = createSandboxManager()
         const wrapGiven = (allowNestedUserNamespaces: unknown) =>
-          SandboxManager.wrapWithSandbox('true', undefined, {
+          manager.wrapWithSandbox('true', undefined, {
             allowNestedUserNamespaces,
           } as Partial<SandboxRuntimeConfig>)
-        const before = SandboxManager.getConfig()
         try {
+          await manager.initialize(configured())
           for (const [session, given, said] of [
             [false, true, 1],
             [undefined, true, 1],
@@ -430,7 +433,7 @@ describe.if(isLinux)(
             [false, 'yes', 0],
             [false, 1, 0],
           ] as const) {
-            SandboxManager.updateConfig(configured(session))
+            manager.updateConfig(configured(session))
             expect([session, given, await wrapGiven(given)]).toEqual([
               session,
               given,
@@ -440,14 +443,13 @@ describe.if(isLinux)(
             ])
           }
           // The one before it leaves nothing behind for the next.
-          SandboxManager.updateConfig(configured(false))
+          manager.updateConfig(configured(false))
           await wrapGiven(true)
-          expect(await SandboxManager.wrapWithSandbox('true')).toContain(
+          expect(await manager.wrapWithSandbox('true')).toContain(
             `SRT_ALLOW_NESTED_USERNS=0 ${APPLY_SECCOMP}`,
           )
         } finally {
-          // The configuration outlives a reset, and the next file's tests.
-          SandboxManager.updateConfig(before ?? configured())
+          await manager.reset()
         }
       },
     )

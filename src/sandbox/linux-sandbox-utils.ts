@@ -811,7 +811,7 @@ function renderBwrapInvocation(
   if (bwrapArgs.length + 2 > BWRAP_MAX_ARGS) {
     throw new LinuxSandboxProfileError(
       'too_many_arguments',
-      `${tooLong} and, passed through a file, would exceed the ${BWRAP_MAX_ARGS} arguments bwrap accepts. Each configured path takes about three arguments, and each environment variable two.`,
+      `${tooLong} and, passed through a file, would exceed the ${BWRAP_MAX_ARGS} arguments bwrap accepts (has ${bwrapArgs.length} bwrap arguments). Each configured path takes about three arguments, and each environment variable two.`,
     )
   }
   let argsFd: number
@@ -1831,7 +1831,6 @@ function pushReadDenyDirMounts(
   for (const writePath of allowedWritePaths) {
     const placement = restorePlacementOf(writePath)
     if (placement === undefined) continue
-    args.push('--bind', placement.source, placement.dest)
     restoredWrites.push(placement)
     logForDebugging(
       `[Sandbox Linux] Re-bound write path wiped by denyRead tmpfs: ${writePath}`,
@@ -1845,10 +1844,8 @@ function pushReadDenyDirMounts(
   for (const allowPath of readAllowPaths) {
     const placement = restorePlacementOf(allowPath)
     if (placement === undefined) continue
-    // Skip only if a write path was re-bound just above AND covers
-    // allowPath. A write path that's an ancestor of the deny dir isn't
-    // re-bound (it wasn't wiped), so allowPath under it still needs
-    // its own ro-bind here.
+    // Skip only if a write path being restored covers allowPath. A write
+    // path above the deny dir was not wiped and will not be restored here.
     if (restoredWrites.some(w => isAtOrUnder(placement.dest, w.dest))) continue
     // Bind the allowed path back over the tmpfs so it's readable
     args.push('--ro-bind', placement.source, placement.dest)
@@ -1856,6 +1853,11 @@ function pushReadDenyDirMounts(
     logForDebugging(
       `[Sandbox Linux] Re-allowed read access within denied region: ${allowPath}`,
     )
+  }
+  // A read carve-out may contain a writable carve-out. Restore its
+  // read-only parent first so it cannot cover the writable child.
+  for (const { source, dest } of restoredWrites) {
+    args.push('--bind', source, dest)
   }
   return { restoredWrites, restoredReads }
 }
@@ -2368,7 +2370,8 @@ function generateFilesystemArgs(
       }
       return stubSkipVetoInputs
     }
-    const denyPaths = writeConfig.denyWithinAllow || []
+    // The pre-pass collects additional deny paths into this wrap-local list.
+    const denyPaths = [...(writeConfig.denyWithinAllow ?? [])]
 
     // Duplicate deny entries must be collapsed: a duplicate
     // --ro-bind /dev/null <dest> hits a char device on the second pass and
@@ -3173,7 +3176,7 @@ function generateFilesystemArgs(
       // The tmpfs goes back at the unit's landing, which is the destination
       // the first pass gave bwrap for it.
       args.push('--tmpfs', unit.landing)
-      for (const restored of [...unit.restoredWrites, ...unit.restoredReads]) {
+      for (const restored of [...unit.restoredReads, ...unit.restoredWrites]) {
         args.push('--ro-bind', restored.source, restored.dest)
       }
     }
@@ -3611,33 +3614,9 @@ export async function wrapCommandWithSandboxLinux(
     // bubblewrap applies in argument order, and helperEnvironmentPrefix sets it.
     bwrapArgs.push('--unsetenv', NESTED_USERNS_ENV)
 
-    // With no helper to refuse user namespaces, bubblewrap is asked to. Never
-    // beside the helper, which makes one of its own, and not under
-    // enableWeakerNestedSandbox: bubblewrap does it by writing a sysctl, and
-    // dies on the read-only /proc/sys of an unprivileged container.
-    if (
-      applySeccompPrefix === undefined &&
-      allowNestedUserNamespaces !== true
-    ) {
-      const bwrap = enableWeakerNestedSandbox
-        ? null
-        : (bwrapPath ?? whichSync('bwrap'))
-      if (bwrap !== null && bwrapCanDisableUserns(bwrap)) {
-        bwrapArgs.push('--disable-userns')
-      } else if (!noUsernsLimitLogged) {
-        noUsernsLimitLogged = true
-        logForDebugging(
-          '[Sandbox Linux] no seccomp helper in use, and bubblewrap cannot disable user namespaces ' +
-            '(needs 0.8.0 or later, not setuid, and no enableWeakerNestedSandbox) - ' +
-            'a sandboxed command that creates one can undo the write denies',
-          { level: 'warn' },
-        )
-      }
-    }
-
     // The helper creates its own user namespace. In weaker nested mode,
     // bubblewrap cannot disable user namespaces on a read-only /proc/sys.
-    if (!applySeccompPrefix) {
+    if (!applySeccompPrefix && allowNestedUserNamespaces !== true) {
       const bwrap = enableWeakerNestedSandbox
         ? null
         : (trustedLauncher?.bwrapPath ?? bwrapPath ?? whichSync('bwrap'))

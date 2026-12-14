@@ -616,7 +616,10 @@ describe.if(isLinux)('Linux sandbox — mount-plan record and ordering', () => {
     try {
       const wrapped = await wrapCommandWithSandboxLinux({
         ...baseParams,
-        writeConfig: { allowOnly: ['/'], denyWithinAllow: [] },
+        writeConfig: {
+          allowOnly: ['/'],
+          denyWithinAllow: [join(cwd, '.bashrc')],
+        },
       })
       const rootBind = wrapped.indexOf('--bind / /')
       const parentPin = wrapped.indexOf(

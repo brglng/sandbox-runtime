@@ -530,11 +530,14 @@ describe.if(isMacOS)('macOS glob denyRead under allowRead', () => {
     expect(denyRegexCount(profile, 'json')).toBe(2)
   })
 
-  it('does not re-emit a broader glob deny over a narrower allow', () => {
+  it('carves a narrower allow out of the re-emitted broader glob deny', () => {
     const profile = profileFor(['/work/**'], ['/work/public'])
     const allowAt = profile.indexOf('(allow file-read*\n  (subpath')
-    expect(denyRegexCount(profile, '/work/')).toBe(1)
+    expect(denyRegexCount(profile, '/work/')).toBe(2)
     expect(profile.indexOf('(deny file-read*')).toBeLessThan(allowAt)
+    const lateDeny = profile.slice(profile.lastIndexOf('(deny file-read*'))
+    expect(lateDeny).toContain('(require-not (subpath')
+    expect(lateDeny).toContain('/work/public')
   })
 
   describe('enforcement', () => {
@@ -792,7 +795,7 @@ describe('write re-bind under an allowRead ancestor of denyRead', () => {
   }
   const writeConfig: FsWriteRestrictionConfig = {
     allowOnly: ['.'], // resolved against process.cwd() == TEST_CWD
-    denyWithinAllow: [],
+    denyWithinAllow: [join(TEST_CWD, '.bashrc')],
   }
 
   beforeAll(() => {
@@ -801,15 +804,12 @@ describe('write re-bind under an allowRead ancestor of denyRead', () => {
     mkdirSync(TEST_CWD, { recursive: true })
     writeFileSync(TEST_ALLOWED_FILE, ALLOWED_CONTENT)
     writeFileSync(TEST_SECRET_FILE, SECRET_CONTENT)
-    // TEST_CWD deliberately contains no DANGEROUS_FILES: the mandatory deny
-    // masks must creat() their mount points inside cwd, which is exactly
-    // what hit EROFS when the ancestor ro-bind covered the rw re-bind.
+    // Leave the explicit deny absent so its mask needs a mount point in cwd.
   })
 
   beforeEach(() => {
     if (!isSupportedPlatform) return
-    // Mandatory deny patterns are relative to process.cwd(); the wrap must
-    // be generated with cwd inside the sandboxed repo.
+    // Resolve the relative allowWrite against the sandboxed cwd.
     originalCwd = process.cwd()
     process.chdir(TEST_CWD)
   })

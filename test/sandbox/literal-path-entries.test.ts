@@ -1332,13 +1332,13 @@ describe.if(isLinux)(
         const wrapsWith = async (
           name: string,
           cwd: string,
+          denyWrite = [join(locked, name)],
         ): Promise<{ denied: string[]; stdout: string }> => {
           const policy = {
             allowWrite: [root],
-            denyWrite: [join(locked, name)],
+            denyWrite,
           }
           chmodSync(locked, 0o000)
-          // Where the wrap looks for dangerous names is the process's own.
           process.chdir(cwd)
           try {
             await initialize(policy)
@@ -1381,11 +1381,12 @@ describe.if(isLinux)(
           expect(stdout).toContain('END')
           expect(existsSync(join(locked, name))).toBe(false)
 
-          // Below the working directory the folder is denied whole, because
-          // the scan for dangerous names could not read it either: its mode
-          // cannot be given back, so what the pattern would match is safe too.
-          const below = await wrapsWith(name, root)
-          expect(below.denied).toEqual([join(locked, name)])
+          // The caller can explicitly deny the entire unreadable directory.
+          const below = await wrapsWith(name, root, [
+            locked,
+            join(locked, name),
+          ])
+          expect(below.denied).toEqual([locked, join(locked, name)])
           expect(below.stdout).not.toContain('CREATED')
           expect(below.stdout).not.toContain('WROTE')
           expect(below.stdout).toContain('END')
@@ -1677,8 +1678,7 @@ describe.if(!isWindows)(
     const savedCwd = process.cwd()
 
     beforeAll(() => {
-      // The built-in write denies are spelled from the working directory and
-      // its ancestors. From the root they are the same on every host.
+      // Keep ambient cwd out of this synthetic profile.
       process.chdir('/')
     })
 
@@ -1805,36 +1805,6 @@ const EXPECTED_MACOS_FILE_RULES = String.raw`; File read
   (regex "^/srt-literal-path-entries/proj/(.*/)?node_modules(/.*)?$")
   (regex "^/srt-literal-path-entries/proj/locked/.*(/.*)?$")
   (regex "^/srt-literal-path-entries/proj/[^/]\\.lock(/.*)?$")
-  (subpath "/.gitconfig")
-  (regex "^/(.*/)?\\.gitconfig(/.*)?$")
-  (subpath "/.gitmodules")
-  (regex "^/(.*/)?\\.gitmodules(/.*)?$")
-  (subpath "/.bashrc")
-  (regex "^/(.*/)?\\.bashrc(/.*)?$")
-  (subpath "/.bash_profile")
-  (regex "^/(.*/)?\\.bash_profile(/.*)?$")
-  (subpath "/.zshrc")
-  (regex "^/(.*/)?\\.zshrc(/.*)?$")
-  (subpath "/.zprofile")
-  (regex "^/(.*/)?\\.zprofile(/.*)?$")
-  (subpath "/.profile")
-  (regex "^/(.*/)?\\.profile(/.*)?$")
-  (subpath "/.ripgreprc")
-  (regex "^/(.*/)?\\.ripgreprc(/.*)?$")
-  (subpath "/.mcp.json")
-  (regex "^/(.*/)?\\.mcp\\.json(/.*)?$")
-  (subpath "/.vscode")
-  (regex "^/(.*/)?\\.vscode/.*(/.*)?$")
-  (subpath "/.idea")
-  (regex "^/(.*/)?\\.idea/.*(/.*)?$")
-  (subpath "/.claude/commands")
-  (regex "^/(.*/)?\\.claude/commands/.*(/.*)?$")
-  (subpath "/.claude/agents")
-  (regex "^/(.*/)?\\.claude/agents/.*(/.*)?$")
-  (subpath "/.git/hooks")
-  (regex "^/(.*/)?\\.git/hooks/.*(/.*)?$")
-  (subpath "/.git/config")
-  (regex "^/(.*/)?\\.git/config(/.*)?$")
   (with message "<tag>"))
 (deny file-write-unlink file-write-create
   (subpath "/srt-literal-path-entries/proj/.git")
@@ -1844,38 +1814,6 @@ const EXPECTED_MACOS_FILE_RULES = String.raw`; File read
   (regex "^/srt-literal-path-entries/proj/locked/.*(/.*)?$")
   (literal "/srt-literal-path-entries/proj/locked")
   (regex "^/srt-literal-path-entries/proj/[^/]\\.lock(/.*)?$")
-  (subpath "/.gitconfig")
-  (regex "^/(.*/)?\\.gitconfig(/.*)?$")
-  (subpath "/.gitmodules")
-  (regex "^/(.*/)?\\.gitmodules(/.*)?$")
-  (subpath "/.bashrc")
-  (regex "^/(.*/)?\\.bashrc(/.*)?$")
-  (subpath "/.bash_profile")
-  (regex "^/(.*/)?\\.bash_profile(/.*)?$")
-  (subpath "/.zshrc")
-  (regex "^/(.*/)?\\.zshrc(/.*)?$")
-  (subpath "/.zprofile")
-  (regex "^/(.*/)?\\.zprofile(/.*)?$")
-  (subpath "/.profile")
-  (regex "^/(.*/)?\\.profile(/.*)?$")
-  (subpath "/.ripgreprc")
-  (regex "^/(.*/)?\\.ripgreprc(/.*)?$")
-  (subpath "/.mcp.json")
-  (regex "^/(.*/)?\\.mcp\\.json(/.*)?$")
-  (subpath "/.vscode")
-  (regex "^/(.*/)?\\.vscode/.*(/.*)?$")
-  (subpath "/.idea")
-  (regex "^/(.*/)?\\.idea/.*(/.*)?$")
-  (subpath "/.claude/commands")
-  (literal "/.claude")
-  (regex "^/(.*/)?\\.claude/commands/.*(/.*)?$")
-  (subpath "/.claude/agents")
-  (regex "^/(.*/)?\\.claude/agents/.*(/.*)?$")
-  (subpath "/.git/hooks")
-  (literal "/.git")
-  (regex "^/(.*/)?\\.git/hooks/.*(/.*)?$")
-  (subpath "/.git/config")
-  (regex "^/(.*/)?\\.git/config(/.*)?$")
   (with message "<tag>"))
 
 ; File read: keep read-denied paths inside write roots in place
