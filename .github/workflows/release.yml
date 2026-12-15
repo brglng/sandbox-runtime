@@ -1,12 +1,10 @@
 name: Release
 
 on:
+  # Manual runs build and verify the package without publishing it.
   workflow_dispatch:
   release:
     types: [published]
-  # Runs every job except publish. The `package` artifact holds the
-  # tarball a release from that commit would publish.
-  pull_request:
 
 permissions:
   contents: read

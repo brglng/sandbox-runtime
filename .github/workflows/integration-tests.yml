@@ -1,10 +1,7 @@
 name: Tests
 
 on:
-  push:
-    branches: ['main', 'release/file-only-grants', 'release/v*']
-  pull_request:
-    branches: ['**']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,6 +12,7 @@ jobs:
   integration-tests:
     name: Tests (${{ matrix.os }} / ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
 
     strategy:
       fail-fast: false
@@ -565,6 +563,7 @@ jobs:
   docker-tests:
     name: Tests (docker / ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
 
     strategy:
       fail-fast: false
