@@ -3122,8 +3122,7 @@ function createManager(
       (mitmCA ||
         credentialRestrictions.denyReadPaths.length ||
         credentialRestrictions.maskedFileBinds.length ||
-        credentialRestrictions.degradeToDenyPaths.length ||
-        javaAgentJarPath)
+        credentialRestrictions.degradeToDenyPaths.length)
     ) {
       throw new Error(
         'Exact macOS filesystem policy cannot be combined with additional file policy',
@@ -3322,7 +3321,10 @@ function createManager(
           socksProxyPort: needsNetworkProxy ? getSocksProxyPort() : undefined,
           proxyAuthToken: needsNetworkProxy ? proxyAuthToken : undefined,
           caCertPath: mitmCA?.trustBundlePath,
-          javaAgentJarPath: needsNetworkProxy ? javaAgentJarPath : undefined,
+          javaAgentJarPath:
+            needsNetworkProxy && !exactFilesystem
+              ? javaAgentJarPath
+              : undefined,
           readConfig,
           writeConfig,
           exactFilesystem,
