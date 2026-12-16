@@ -1465,6 +1465,7 @@ function createManager(
       httpServer: httpProxyServer,
       handleSocksConnection: s => socksProxyServer!.handleConnection(s),
       httpBackendPortRange: portRange,
+      httpBackendOnTcp: config?.networkOnly !== undefined,
     })
 
     const mux = muxProxyServer
@@ -3347,6 +3348,7 @@ function createManager(
           gitSafeDirectories,
           enableWeakerNetworkIsolation: getEnableWeakerNetworkIsolation(),
           allowAppleEvents: getAllowAppleEvents(),
+          networkOnly: config?.networkOnly,
           binShell,
         })
       }

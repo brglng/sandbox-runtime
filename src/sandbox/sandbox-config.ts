@@ -1248,6 +1248,13 @@ export const SandboxRuntimeConfigSchema = z
           'unrelated processes owned by the user. Only enable from trusted configuration. ' +
           'Default: false.',
       ),
+    networkOnly: z
+      .object({ denyWrite: z.array(z.string()).optional() })
+      .optional()
+      .describe(
+        'macOS only, with filesystem.disabled. Restrict only the network, and the apps and ' +
+          'services that could use it for a command.',
+      ),
     allowPty: z
       .boolean()
       .optional()
