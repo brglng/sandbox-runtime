@@ -181,7 +181,7 @@ const MAX_MISSING_NAMES_PASSED = 40
  * removes access, and the mask must land on the inode that writes through
  * the symlink actually reach.
  */
-function resolveSymlinkedDenyPath(
+export function resolveSymlinkedDenyPath(
   targetPath: string,
   alsoDenied?: string[],
 ): string | null {
@@ -3512,7 +3512,7 @@ export async function wrapCommandWithSandboxLinux(
           1080, // Internal SOCKS listener port
           caCertPath,
           proxyAuthToken,
-          writeConfig === undefined,
+          writeConfig === undefined || writeConfig.allowByDefault,
           attributionKey,
         )
         for (const entry of proxyEnv) {

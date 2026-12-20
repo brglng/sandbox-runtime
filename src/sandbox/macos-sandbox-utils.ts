@@ -11,6 +11,7 @@ import {
 import * as path from 'path'
 import { logForDebugging } from '../utils/debug.js'
 import { buildJavaToolOptions } from './java-proxy-agent.js'
+import { resolveSymlinkedDenyPath } from './linux-sandbox-utils.js'
 import {
   normalizePathForSandbox,
   generateProxyEnvVars,
@@ -36,10 +37,7 @@ import type {
   FsReadRestrictionConfig,
   FsWriteRestrictionConfig,
 } from './sandbox-schemas.js'
-import type {
-  IgnoreViolationsConfig,
-  SandboxRuntimeConfig,
-} from './sandbox-config.js'
+import type { IgnoreViolationsConfig } from './sandbox-config.js'
 
 export const supportsTrustedMacOSBootstrap = true
 export const supportsMacOSExactFilesystem = true
@@ -259,6 +257,7 @@ export interface MacOSSandboxParams {
   allowUnixSocketPaths?: string[]
   allowAllUnixSockets?: boolean
   allowLocalBinding?: boolean
+  allowLocalPorts?: number[]
   allowMachLookup?: string[]
   readConfig?: FsReadRestrictionConfig
   writeConfig?: FsWriteRestrictionConfig
@@ -291,7 +290,7 @@ export interface MacOSSandboxParams {
   gitSafeDirectories?: readonly string[]
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
-  networkOnly?: SandboxRuntimeConfig['networkOnly']
+  allowByDefault?: boolean
   binShell?: string
   filesystemDiagnosticTag?: string
 }
@@ -309,7 +308,7 @@ export type SandboxViolationCallback = (
 
 const sessionSuffix = `_${Math.random().toString(36).slice(2, 11)}_SBX`
 
-/** TMPDIR of commands under networkOnly, where they may have Unix sockets. */
+/** TMPDIR of commands under allowByDefault, where they may have Unix sockets. */
 let ownFolder: string | undefined
 
 /**
@@ -449,6 +448,18 @@ function toPathEntry(pathPattern: string): PathEntry {
         glob: false,
         path: normalizePathForSandbox(pathPattern, { literal: true }),
       }
+}
+
+/** macOS judges a write by the real path: of what a link leads to, or of the link's own place. */
+function realSpellingsOf(literalPath: string): string[] {
+  const resolved = (p: string): string => resolveSymlinkedDenyPath(p) ?? p
+  return [
+    ...new Set([
+      literalPath,
+      resolved(literalPath),
+      nameLocation(literalPath, resolved),
+    ]),
+  ]
 }
 
 /**
@@ -1158,6 +1169,15 @@ function generateWriteRules(
     ...(config.literalDenyWithinAllow ?? []).map(toLiteralPathEntry),
   ]
   denyEntries.push(...alsoReadAs(config.denyWithinAllow, 'deny'))
+  // Every link leads somewhere writable.
+  if (config.allowByDefault) {
+    denyEntries.push(
+      ...denyEntries
+        .filter(entry => !entry.glob)
+        .flatMap(entry => realSpellingsOf(entry.path))
+        .map(toLiteralPathEntry),
+    )
+  }
 
   const { groups, rest: ungrouped } = groupLiteralDenyPaths(denyEntries)
   const groupFilters = groups.map(literalDenyGroupFilters)
@@ -1210,14 +1230,14 @@ function generateSandboxProfile({
   allowUnixSocketPaths,
   allowAllUnixSockets,
   allowLocalBinding,
+  allowLocalPorts = [],
   allowMachLookup,
   allowPty,
   allowBrowserProcess = false,
   allowProcessSignals = false,
   enableWeakerNetworkIsolation = false,
   allowAppleEvents = false,
-  networkOnly = false,
-  denyWrite = [],
+  allowByDefault = false,
   logTag,
   filesystemDiagnostics,
 }: {
@@ -1233,20 +1253,20 @@ function generateSandboxProfile({
   allowUnixSocketPaths?: string[]
   allowAllUnixSockets?: boolean
   allowLocalBinding?: boolean
+  allowLocalPorts?: number[]
   allowMachLookup?: string[]
   allowPty?: boolean
   allowBrowserProcess?: boolean
   allowProcessSignals?: boolean
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
-  networkOnly?: boolean
-  denyWrite?: string[]
+  allowByDefault?: boolean
   logTag: string
   filesystemDiagnostics: boolean
 }): string {
   const profile: string[] = [
     '(version 1)',
-    ...(networkOnly
+    ...(allowByDefault
       ? [
           '(allow default)',
           // A command could reach other hosts by any of these, some through
@@ -1263,7 +1283,7 @@ function generateSandboxProfile({
     '; Process permissions',
     '(allow process-exec)',
     '(allow process-fork)',
-    ...(networkOnly
+    ...(allowByDefault
       ? [
           // ps is setuid, and macOS does not run those in a sandbox.
           '(allow process-exec* (literal "/bin/ps") (with no-sandbox))',
@@ -1474,6 +1494,9 @@ function generateSandboxProfile({
       profile.push('(allow network-inbound (local ip "*:*"))')
       profile.push('(allow network-outbound (remote ip "localhost:*"))')
     }
+    for (const port of allowLocalPorts) {
+      profile.push(`(allow network-outbound (remote ip "localhost:${port}"))`)
+    }
     // Unix domain sockets for local IPC (SSH agent, Docker, Gradle, etc.)
     // Three separate operations must be allowed:
     // 1. system-socket: socket(AF_UNIX, ...) syscall — creates the socket fd (no path context)
@@ -1498,14 +1521,14 @@ function generateSandboxProfile({
         const normalizedPath = normalizePathForSandbox(socketPath)
         // For sockets alone: macOS refuses to link a file into a folder that
         // allows more for it, and commands link files into TMPDIR.
-        if (networkOnly) profile.push('(with-filter (vnode-type SOCKET)')
+        if (allowByDefault) profile.push('(with-filter (vnode-type SOCKET)')
         profile.push(
           `(allow network-bind (local unix-socket (subpath ${escapePath(normalizedPath)})))`,
         )
         profile.push(
           `(allow network-outbound (remote unix-socket (subpath ${escapePath(normalizedPath)})))`,
         )
-        if (networkOnly) profile.push(')')
+        if (allowByDefault) profile.push(')')
       }
       for (const socketPath of allowUnixSocketPaths ?? []) {
         profile.push(
@@ -1569,16 +1592,6 @@ function generateSandboxProfile({
     // Write rules
     profile.push('; File write')
     profile.push(...generateWriteRules(writeConfig, logTag, writeRoots))
-    const deniedWrites = denyWrite.map(toLiteralPathEntry)
-    profile.push(
-      ...renderRule(
-        'deny',
-        ['file-write*'],
-        new Set(deniedWrites.map(denyPathFilter)),
-        logTag,
-      ),
-      ...generateMoveBlockingRules(deniedWrites, logTag),
-    )
 
     // Read-denied paths inside write roots: the read section's unlink/create
     // re-allow for write roots (and the write section's file-write* allows)
@@ -1666,7 +1679,7 @@ function generateSandboxProfile({
     profile.push('(allow ipc-posix-shm*)')
   }
 
-  if (networkOnly) {
+  if (allowByDefault) {
     profile.push(
       // The user's tmux runs what it is sent outside the sandbox. Its socket
       // must not be moved to where a command may connect.
@@ -1716,6 +1729,7 @@ export function wrapCommandWithSandboxMacOS(
     allowUnixSocketPaths,
     allowAllUnixSockets,
     allowLocalBinding,
+    allowLocalPorts,
     allowMachLookup,
     readConfig,
     writeConfig,
@@ -1730,7 +1744,7 @@ export function wrapCommandWithSandboxMacOS(
     gitSafeDirectories,
     enableWeakerNetworkIsolation = false,
     allowAppleEvents = false,
-    networkOnly,
+    allowByDefault,
     binShell,
     filesystemDiagnosticTag,
   } = params
@@ -1798,7 +1812,9 @@ export function wrapCommandWithSandboxMacOS(
 
   // With ps, a command could read what its own environment hides.
   const tempFolder =
-    networkOnly && !hasWriteRestrictions && !hasEnvRestrictions
+    allowByDefault &&
+    (!writeConfig || writeConfig.allowByDefault) &&
+    !hasEnvRestrictions
       ? ensureOwnFolder()
       : undefined
 
@@ -1814,17 +1830,17 @@ export function wrapCommandWithSandboxMacOS(
     allowUnixSocketPaths,
     allowAllUnixSockets,
     allowLocalBinding,
+    allowLocalPorts,
     allowMachLookup,
     allowPty,
     allowBrowserProcess,
     allowProcessSignals,
     enableWeakerNetworkIsolation,
     allowAppleEvents,
-    denyWrite: networkOnly?.denyWrite,
     logTag,
     filesystemDiagnostics: filesystemDiagnosticTag !== undefined,
     ...(tempFolder !== undefined && {
-      networkOnly: true,
+      allowByDefault: true,
       allowUnixSockets: [...(allowUnixSockets ?? []), tempFolder],
       allowMachLookup: [
         ...(allowMachLookup ?? []),
@@ -1845,7 +1861,7 @@ export function wrapCommandWithSandboxMacOS(
     socksProxyPort,
     caCertPath,
     proxyAuthToken,
-    writeConfig === undefined,
+    writeConfig === undefined || writeConfig.allowByDefault,
     encodeSandboxedCommand(attributionCommand),
   )
   if (tempFolder !== undefined) {
@@ -1880,6 +1896,7 @@ export function wrapCommandWithSandboxMacOS(
   const loopbackReachable =
     needsNetworkRestriction &&
     (allowLocalBinding ||
+      (allowLocalPorts?.length ?? 0) > 0 ||
       httpProxyPort !== undefined ||
       socksProxyPort !== undefined)
   const javaToolOptions = buildJavaToolOptions({

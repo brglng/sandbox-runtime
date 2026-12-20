@@ -12,6 +12,11 @@ import {
 } from './path-entries.js'
 import type { Readable, Writable } from 'node:stream'
 import { createHttpProxyServer } from './http-proxy.js'
+import {
+  hasNetworkRules,
+  judgeConnection,
+  refusalOfRequest,
+} from './network-rules.js'
 import { assertTlsTerminationSupported } from './emitted-connection.js'
 import { createSocksProxyServer } from './socks-proxy.js'
 import type { SocksProxyWrapper } from './socks-proxy.js'
@@ -1113,6 +1118,30 @@ function createManager(
     return (own ? reasons[entry] : undefined) ?? 'host is on the deny list'
   }
 
+  /** Whether the running proxy was given a request filter, which it takes only at its start. */
+  let proxyFiltersRequests = false
+
+  async function judgeConnectionByRules(
+    host: string,
+    port: number,
+    isTunnel: boolean,
+  ): Promise<string | true | undefined> {
+    if (!config || !hasNetworkRules(config.network)) return undefined
+    const isRead =
+      proxyFiltersRequests && mitmCA && shouldTerminateTLSForHost(host)
+    try {
+      const answer = await judgeConnection(
+        config.network,
+        canonicalizeHost(host) ?? host,
+        port,
+        !isRead ? 'unread' : isTunnel ? 'tunnel' : 'read',
+      )
+      return typeof answer === 'string' ? sanitizeDenialReason(answer) : answer
+    } catch {
+      return 'permission prompt failed'
+    }
+  }
+
   async function filterNetworkRequest(
     port: number,
     host: string,
@@ -1120,6 +1149,7 @@ function createManager(
     encodedCommand?: string,
     explain?: (reason: string) => void,
     signal?: AbortSignal,
+    isTunnel = false,
   ): Promise<boolean> {
     const denied = (reason: string): false => {
       recordOutboundDeny(host, port, reason, encodedCommand)
@@ -1164,6 +1194,9 @@ function createManager(
       }
     }
 
+    const byRules = await judgeConnectionByRules(host, port, isTunnel)
+    if (typeof byRules === 'string') return denied(byRules)
+
     // Check allowed domains
     for (const allowedDomain of config.network.allowedDomains) {
       if (matchesDomainPatternWithPort(canonicalHost, port, allowedDomain)) {
@@ -1171,6 +1204,8 @@ function createManager(
         return true
       }
     }
+
+    if (byRules) return true
 
     // strictAllowlist makes the configured allowlist deterministic enforcement:
     // neither a per-command allow list nor the callback below can widen it.
@@ -1359,6 +1394,10 @@ function createManager(
   ): Promise<number> {
     const injectCredentials = buildCredentialInjector()
     const injectBodyCredentials = buildBodyCredentialInjector()
+    const filterRequest = config?.network.filterRequest
+    proxyFiltersRequests =
+      filterRequest !== undefined ||
+      (config !== undefined && hasNetworkRules(config.network))
     httpProxyServer = createHttpProxyServer({
       filter: (port, host, _socket, encodedCommand, explain) =>
         filterNetworkRequest(
@@ -1371,7 +1410,27 @@ function createManager(
       getMitmSocketPath,
       mitmCA,
       shouldTerminateTLS: shouldTerminateTLSForHost,
-      filterRequest: config?.network.filterRequest,
+      // The rules come last, so that no yes is spent on a request that is refused anyway.
+      filterRequest: proxyFiltersRequests
+        ? async (request, info) => {
+            const decision = (await filterRequest?.(request, info)) ?? {
+              action: filterRequest ? 'deny' : 'allow',
+            }
+            const reason =
+              decision.action !== 'allow'
+                ? undefined
+                : config
+                  ? await refusalOfRequest(config.network, request, info)
+                  : 'sandbox policy unavailable'
+            return reason === undefined ? decision : { action: 'deny', reason }
+          }
+        : undefined,
+      refuseTunnel: async (port, host, encodedCommand) => {
+        const byRules = await judgeConnectionByRules(host, port, true)
+        if (typeof byRules !== 'string') return false
+        recordOutboundDeny(host, port, byRules, encodedCommand)
+        return true
+      },
       plaintextHeaderSet: config?.network.allowPlaintextHeaderSet,
       stripResponseHeaders: config?.network.stripResponseHeaders,
       refuseOpaqueTunnels: config?.network.refuseOpaqueTunnels,
@@ -1422,6 +1481,7 @@ function createManager(
           encodedCommand,
           undefined,
           signal,
+          true,
         ),
       getMitmSocketPath,
       parentProxy,
@@ -1465,7 +1525,7 @@ function createManager(
       httpServer: httpProxyServer,
       handleSocksConnection: s => socksProxyServer!.handleConnection(s),
       httpBackendPortRange: portRange,
-      httpBackendOnTcp: config?.networkOnly !== undefined,
+      httpBackendOnTcp: allowsByDefault(),
     })
 
     const mux = muxProxyServer
@@ -2258,7 +2318,7 @@ function createManager(
     }
 
     // The library itself writable from inside the sandbox: see own-files.ts.
-    if (!config?.filesystem.disabled) {
+    if (!config?.filesystem.disabled && !opensWrites()) {
       try {
         const ownInstall = ownInstallWarning(writeRootsOf(getFsWriteConfig()))
         if (ownInstall !== undefined) warnings.push(ownInstall)
@@ -2633,6 +2693,30 @@ function createManager(
     }
   }
 
+  /** A config that the schema would refuse gets the full sandbox. */
+  function allowsByDefault(): boolean {
+    return (
+      config?.default === 'allow' &&
+      config.network.default === 'deny' &&
+      getPlatform() === 'macos'
+    )
+  }
+
+  /** A per-call filesystem override opens writes only if it says so itself. */
+  function opensWrites(
+    perCall?: Partial<SandboxRuntimeConfig['filesystem']>,
+  ): boolean {
+    const filesystem = perCall ?? config?.filesystem
+    const inherited = !perCall && allowsByDefault() ? 'allow' : 'deny'
+    return (
+      filesystem?.disabled !== false &&
+      (filesystem?.default ?? inherited) === 'allow' &&
+      getPlatform() !== 'windows'
+    )
+  }
+
+  const OPEN_WRITES = { allowOnly: ['/'], allowByDefault: true as const }
+
   function getFsWriteConfig(): FsWriteRestrictionConfig {
     if (!config) {
       return { allowOnly: getDefaultWritePaths(), denyWithinAllow: [] }
@@ -2661,6 +2745,7 @@ function createManager(
         config.filesystem.allowWrite,
         config.filesystem.denyWrite,
       ),
+      ...(opensWrites() && OPEN_WRITES),
     }
   }
 
@@ -3160,9 +3245,14 @@ function createManager(
           customConfig?.filesystem?.allowWrite ?? config?.filesystem.allowWrite,
           customConfig?.filesystem?.denyWrite ?? config?.filesystem.denyWrite,
         ),
+        ...(opensWrites(customConfig?.filesystem) && OPEN_WRITES),
       }
       // For a caller that never reads checkDependencies(), the CLI among them.
-      if (!trustedLauncher && !ownInstallLogged) {
+      if (
+        !trustedLauncher &&
+        !ownInstallLogged &&
+        !writeConfig.allowByDefault
+      ) {
         ownInstallLogged = true
         try {
           const ownInstall = ownInstallWarning(writeRootsOf(writeConfig))
@@ -3337,6 +3427,7 @@ function createManager(
           allowUnixSocketPaths: config?.network.allowUnixSocketPaths,
           allowAllUnixSockets: getAllowAllUnixSockets(),
           allowLocalBinding: getAllowLocalBinding(),
+          allowLocalPorts: config?.network?.allowLocalPorts,
           allowMachLookup: getAllowMachLookup(),
           ignoreViolations: getIgnoreViolations(),
           allowPty,
@@ -3348,7 +3439,7 @@ function createManager(
           gitSafeDirectories,
           enableWeakerNetworkIsolation: getEnableWeakerNetworkIsolation(),
           allowAppleEvents: getAllowAppleEvents(),
-          networkOnly: config?.networkOnly,
+          allowByDefault: allowsByDefault(),
           binShell,
         })
       }
@@ -3947,10 +4038,15 @@ function createManager(
     // Deep clone the config to avoid mutations. structuredClone cannot clone
     // functions, so pull filterRequest out, clone the rest, and put it back —
     // a function reference is immutable in the sense that matters here.
-    const { filterRequest, authorizeUnauthenticatedSocksRequest, ...rest } =
-      newConfig.network
+    const {
+      filterRequest,
+      ruleCallbacks,
+      authorizeUnauthenticatedSocksRequest,
+      ...rest
+    } = newConfig.network
     config = structuredClone({ ...newConfig, network: rest })
     config.network.filterRequest = filterRequest
+    config.network.ruleCallbacks = ruleCallbacks
     config.network.authorizeUnauthenticatedSocksRequest =
       authorizeUnauthenticatedSocksRequest
     configInstalls++
