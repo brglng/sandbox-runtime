@@ -2002,7 +2002,13 @@ function generateFilesystemArgs(
   const isAllowedWriteRoot = (candidatePath: string): boolean =>
     allowedWritePaths.includes(candidatePath)
   const LINUX_ESSENTIAL_SYSTEM_READ_PATHS: readonly string[] = [
-    '/usr',
+    '/usr/bin',
+    '/usr/sbin',
+    '/usr/lib',
+    '/usr/lib64',
+    '/usr/lib32',
+    '/usr/libexec',
+    '/usr/share',
     '/lib',
     '/lib64',
     '/lib32',
