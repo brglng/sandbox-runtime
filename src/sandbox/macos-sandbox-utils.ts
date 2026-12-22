@@ -42,6 +42,27 @@ import type { IgnoreViolationsConfig } from './sandbox-config.js'
 export const supportsTrustedMacOSBootstrap = true
 export const supportsMacOSExactFilesystem = true
 
+const MACOS_ESSENTIAL_SYSTEM_READ_PATHS: readonly string[] = [
+  '/System',
+  '/usr/lib',
+  '/usr/bin',
+  '/usr/share',
+  '/bin',
+  '/sbin',
+  '/Library/Apple',
+  '/Library/Preferences',
+  '/dev',
+  '/private/var/db/timezone',
+  '/private/etc/localtime',
+  '/private/etc/ssl',
+  '/private/etc/resolv.conf',
+  '/private/etc/hosts',
+  '/private/etc/protocols',
+  '/private/etc/services',
+  '/opt/homebrew',
+  '/usr/local',
+]
+
 type ExactFilesystem = {
   denyRead: readonly string[]
   denyWrite: readonly string[]
@@ -82,23 +103,38 @@ export function generateExactFileRules(
   }
   const within = (entry: string, root: string) =>
     entry === root || isPathStrictlyUnder(entry, root)
-  const hardDenyWrite = [...new Set([...fs.denyRead, ...fs.denyWrite])]
+  const denyRootRead = fs.denyRead.includes('/')
+  const denyRootWrite = fs.denyWrite.includes('/')
+  const subDenyRead = denyRootRead
+    ? fs.denyRead.filter(entry => entry !== '/')
+    : fs.denyRead
+  const subDenyWrite = denyRootRead
+    ? fs.denyWrite.filter(entry => entry !== '/')
+    : fs.denyWrite
+  const hardDenyWrite = [...new Set([...subDenyRead, ...subDenyWrite])]
   const denyWrite = [...new Set([...hardDenyWrite, ...grants])]
   if (
-    denyWrite.includes('/') ||
+    (!denyRootRead && denyRootWrite) ||
+    grants.includes('/') ||
     grants.some((grant, i) =>
       [...hardDenyWrite, ...fs.allowReadFiles, ...grants.slice(0, i)].some(
         entry => overlapsMacOSPath(entry, grant),
       ),
     ) ||
-    fs.allowRead.some(entry => fs.denyRead.some(root => within(entry, root))) ||
-    fs.allowWrite.some(entry =>
-      hardDenyWrite.some(root => within(entry, root)),
+    fs.allowRead.some(
+      entry =>
+        (denyRootRead && entry === '/') ||
+        subDenyRead.some(root => within(entry, root)),
+    ) ||
+    fs.allowWrite.some(
+      entry =>
+        (denyRootWrite && entry === '/') ||
+        hardDenyWrite.some(root => within(entry, root)),
     ) ||
     fs.allowReadFiles.some(
       entry =>
         !fs.denyRead.some(root => root === path.posix.dirname(entry)) ||
-        fs.denyRead.some(
+        subDenyRead.some(
           root =>
             within(root, entry) ||
             (within(entry, root) && root !== path.posix.dirname(entry)),
@@ -109,6 +145,16 @@ export function generateExactFileRules(
       'Overlapping exact macOS filesystem rules are not representable',
     )
   }
+  const effectiveAllowRead = denyRootRead
+    ? [
+        ...new Set([
+          ...MACOS_ESSENTIAL_SYSTEM_READ_PATHS.filter(
+            entry => !subDenyRead.some(root => within(entry, root)),
+          ),
+          ...fs.allowRead,
+        ]),
+      ]
+    : fs.allowRead
   const rules = (
     action: string,
     op: string,
@@ -123,14 +169,20 @@ export function generateExactFileRules(
   // The new exception precedes hard denies. Directory traversal metadata for
   // legacy paths must not reopen a grant path if its vnode stops being a file.
   return [
-    '(allow file-read*)',
-    ...rules('allow', 'file-read*', fs.allowRead),
+    ...(denyRootRead
+      ? [
+          ...rules('deny', 'file-read*', ['/']),
+          '(allow file-read* (literal "/"))',
+          '(allow file-read-metadata (literal "/etc") (literal "/var"))',
+        ]
+      : ['(allow file-read*)']),
+    ...rules('allow', 'file-read*', effectiveAllowRead),
     ...rules('deny', 'file-read*', grants),
     ...grants.map(
       grant =>
         `(allow file-read-data file-read-metadata (require-all (literal ${escapePath(grant)}) (vnode-type REGULAR-FILE)))`,
     ),
-    ...rules('deny', 'file-read*', fs.denyRead),
+    ...rules('deny', 'file-read*', subDenyRead),
     ...rules('allow', 'file-read*', fs.allowReadFiles, 'literal'),
     ...(fs.denyRead.length
       ? [
@@ -138,6 +190,9 @@ export function generateExactFileRules(
             ? `(allow file-read-metadata (require-all (vnode-type DIRECTORY) ${grants.map(grant => `(require-not (subpath ${escapePath(grant)}))`).join(' ')}))`
             : '(allow file-read-metadata (vnode-type DIRECTORY))',
         ]
+      : []),
+    ...(denyRootRead && denyRootWrite
+      ? rules('deny', 'file-write*', ['/'])
       : []),
     ...rules('allow', 'file-write*', fs.allowWrite),
     ...rules('deny', 'file-write*', denyWrite),
@@ -176,9 +231,14 @@ function overlapsMacOSPath(left: string, right: string): boolean {
 function validateRegularFileReadGrants(fs: ExactFilesystem): void {
   const grants = fs.regularFileReadGrants ?? []
   if (!grants.length) return
+  const denyRootRead = fs.denyRead.includes('/')
   const protectedPaths = [
-    ...fs.denyRead,
-    ...fs.denyWrite,
+    ...(denyRootRead
+      ? fs.denyRead.filter(entry => entry !== '/')
+      : fs.denyRead),
+    ...(denyRootRead
+      ? fs.denyWrite.filter(entry => entry !== '/')
+      : fs.denyWrite),
     ...fs.allowReadFiles,
   ].map(canonicalExistingPrefix)
   for (const grant of grants) {
@@ -1071,6 +1131,20 @@ function generateReadRules(
 
   // Re-allow specific paths within denied regions (allowWithinDeny takes precedence)
   const allowFilters = new Set(resolved.allows.map(a => pathFilter(a)))
+  if (deniesRoot) {
+    const nonRootLiteralDenies = resolved.denies
+      .filter(d => !d.glob && d.path !== '/')
+      .map(d => d.path)
+    for (const systemPath of MACOS_ESSENTIAL_SYSTEM_READ_PATHS) {
+      if (
+        !nonRootLiteralDenies.some(
+          root => systemPath === root || isPathStrictlyUnder(systemPath, root),
+        )
+      ) {
+        allowFilters.add(`(subpath ${escapePath(systemPath)})`)
+      }
+    }
+  }
   rules.push(...renderRule('allow', ['file-read*'], allowFilters, logTag))
 
   // Denies the allow block would otherwise win over (last-match-wins) land
@@ -1087,6 +1161,7 @@ function generateReadRules(
   // names but no subtree contents.
   if (deniesRoot || late.coversRoot) {
     rules.push(`(allow file-read* (literal "/"))`)
+    rules.push('(allow file-read-metadata (literal "/etc") (literal "/var"))')
   }
 
   // Allow stat/lstat on all directories so that realpath() can traverse

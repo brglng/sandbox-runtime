@@ -2001,13 +2001,49 @@ function generateFilesystemArgs(
     )
   const isAllowedWriteRoot = (candidatePath: string): boolean =>
     allowedWritePaths.includes(candidatePath)
+  const LINUX_ESSENTIAL_SYSTEM_READ_PATHS: readonly string[] = [
+    '/usr',
+    '/lib',
+    '/lib64',
+    '/lib32',
+    '/bin',
+    '/sbin',
+    '/etc/ld.so.cache',
+    '/etc/ld.so.conf',
+    '/etc/ld.so.conf.d',
+    '/etc/ssl',
+    '/etc/ca-certificates',
+    '/etc/pki',
+    '/etc/resolv.conf',
+    '/etc/hosts',
+    '/etc/nsswitch.conf',
+    '/etc/localtime',
+    '/etc/passwd',
+    '/etc/group',
+    '/etc/alternatives',
+  ]
+  const deniesRoot = (readConfig?.denyOnly || []).some(
+    p => normalizePathForSandbox(p, { literal: true }) === '/',
+  )
+  const explicitNonRootDenies = (readConfig?.denyOnly || [])
+    .map(p => normalizePathForSandbox(p, { literal: true }))
+    .filter(p => p !== '/')
   // Resolves symlinks, so computed on first use, which is after the
   // mandatory-deny scan.
   let readAllowPathsMemo: string[] | undefined
   const readAllowPaths = (): string[] =>
-    (readAllowPathsMemo ??= (readConfig?.allowWithinDeny || []).map(p =>
-      normalizePathForSandbox(p, { literal: true }),
-    ))
+    (readAllowPathsMemo ??= [
+      ...(readConfig?.allowWithinDeny || []).map(p =>
+        normalizePathForSandbox(p, { literal: true }),
+      ),
+      ...(deniesRoot
+        ? LINUX_ESSENTIAL_SYSTEM_READ_PATHS.filter(
+            p =>
+              fs.existsSync(p) &&
+              !explicitNonRootDenies.some(deny => isAtOrUnder(p, deny)),
+          )
+        : []),
+    ])
   let ownReadAllowPathsMemo: string[] | undefined
   const ownReadAllowPaths = (): string[] =>
     (ownReadAllowPathsMemo ??= (readConfig?.ownAllowWithinDeny ?? []).map(p =>
