@@ -2039,16 +2039,18 @@ function generateFilesystemArgs(
   let readAllowPathsMemo: string[] | undefined
   const readAllowPaths = (): string[] =>
     (readAllowPathsMemo ??= [
-      ...(readConfig?.allowWithinDeny || []).map(p =>
-        normalizePathForSandbox(p, { literal: true }),
-      ),
-      ...(deniesRoot
-        ? LINUX_ESSENTIAL_SYSTEM_READ_PATHS.filter(
-            p =>
-              fs.existsSync(p) &&
-              !explicitNonRootDenies.some(deny => isAtOrUnder(p, deny)),
-          )
-        : []),
+      ...new Set([
+        ...(readConfig?.allowWithinDeny || []).map(p =>
+          normalizePathForSandbox(p, { literal: true }),
+        ),
+        ...(deniesRoot
+          ? LINUX_ESSENTIAL_SYSTEM_READ_PATHS.filter(
+              p =>
+                fs.existsSync(p) &&
+                !explicitNonRootDenies.some(deny => isAtOrUnder(p, deny)),
+            )
+          : []),
+      ]),
     ])
   let ownReadAllowPathsMemo: string[] | undefined
   const ownReadAllowPaths = (): string[] =>
