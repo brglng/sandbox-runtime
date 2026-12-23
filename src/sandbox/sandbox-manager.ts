@@ -3200,7 +3200,7 @@ function createManager(
 
     // Get configs - use custom if provided, otherwise fall back to main config
     // If neither exists, defaults to empty arrays (most restrictive)
-    // Always include default system write paths (like /dev/null, /tmp/claude)
+    // Always include default system write paths
     let writeConfig: FsWriteRestrictionConfig | undefined
     let readConfig: FsReadRestrictionConfig | undefined
     if (
