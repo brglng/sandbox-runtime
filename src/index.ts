@@ -12,8 +12,16 @@ export {
 } from './sandbox/sandbox-manager.js'
 export {
   supportsInvocationFilesystemDiagnostics,
+  supportsInvocationUnixSocketDiagnostics,
+  supportsInvocationUnauthenticatedSocksDiagnostics,
+  type ResourceDiagnosticPrecision,
+  type InvocationDiagnosticCapabilities,
   type FilesystemDiagnostic,
+  type UnixSocketDiagnostic,
+  type UnauthenticatedSocksProxyDiagnostic,
+  type SandboxDiagnostic,
   type FilesystemDiagnostics,
+  type InvocationDiagnostics,
   type SandboxCommandWithDiagnostics,
 } from './sandbox/filesystem-diagnostics.js'
 export { SandboxViolationStore } from './sandbox/sandbox-violation-store.js'

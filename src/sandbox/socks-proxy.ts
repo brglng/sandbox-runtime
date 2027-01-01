@@ -25,6 +25,12 @@ export type AuthorizeUnauthenticatedSocksRequest = (
   signal: AbortSignal,
 ) => RecheckSocksRequest | undefined | Promise<RecheckSocksRequest | undefined>
 
+export type UnauthenticatedSocksRefusalInfo = {
+  destinationHost?: string
+  destinationPort?: number
+  reason: 'unauthenticated' | 'unauthorized'
+}
+
 export interface SocksProxyServerOptions {
   filter(
     port: number,
@@ -95,6 +101,20 @@ export interface SocksProxyServerOptions {
 
   /** Called for each CONNECT refused under refuseOpaqueTunnels. */
   onTunnelRefused?(port: number, host: string, encodedCommand?: string): void
+
+  /** Called when an unauthenticated SOCKS5 connection is refused or unauthorized. */
+  onUnauthenticatedRefused?(info: UnauthenticatedSocksRefusalInfo): void
+
+  /**
+   * Called synchronously when a SOCKS connection is accepted to capture the
+   * diagnostic scope active at connection start. If provided, any later
+   * unauthenticated/unauthorized refusal on that socket is reported only
+   * through the returned callback (or discarded if undefined), preventing
+   * deferred refusals from leaking into a subsequent invocation scope.
+   */
+  beginUnauthenticatedAttempt?():
+    | ((info: UnauthenticatedSocksRefusalInfo) => void)
+    | undefined
 }
 
 // VER, REP=0x01 (general SOCKS server failure), RSV, ATYP=IPv4, 0.0.0.0:0.
@@ -140,6 +160,20 @@ export function createSocksProxyServer(
 
   const { getConfigRevision } = options
   const approvedPayloads = new WeakMap<Duplex, Buffer>()
+  const refusalRecorders = new WeakMap<
+    Duplex,
+    ((info: UnauthenticatedSocksRefusalInfo) => void) | undefined
+  >()
+  const reportUnauthenticatedRefusal = (
+    socket: Duplex,
+    info: UnauthenticatedSocksRefusalInfo,
+  ): void => {
+    if (options.beginUnauthenticatedAttempt) {
+      refusalRecorders.get(socket)?.(info)
+    } else {
+      options.onUnauthenticatedRefused?.(info)
+    }
+  }
   const validateDestination =
     (
       checkUnauthenticated: boolean,
@@ -220,7 +254,14 @@ export function createSocksProxyServer(
         : undefined
       const recheck = authorize ? await authorize(signal) : undefined
       if (disconnected()) return false
-      if (authorize && typeof recheck !== 'function') return false
+      if (authorize && typeof recheck !== 'function') {
+        reportUnauthenticatedRefusal(socket, {
+          destinationHost: hostname,
+          destinationPort: port,
+          reason: 'unauthorized',
+        })
+        return false
+      }
 
       if (getConfigRevision?.() !== revision) return false
 
@@ -247,7 +288,17 @@ export function createSocksProxyServer(
       // Recheck it after ordinary authorization (which can await a prompt).
       const approved = !recheck || (await recheck()) === true
       if (disconnected()) return false
-      if (!approved || getConfigRevision?.() !== revision) return false
+      if (!approved) {
+        if (checkUnauthenticated) {
+          reportUnauthenticatedRefusal(socket, {
+            destinationHost: hostname,
+            destinationPort: port,
+            reason: 'unauthorized',
+          })
+        }
+        return false
+      }
+      if (getConfigRevision?.() !== revision) return false
 
       logForDebugging(`Connection allowed to ${hostname}:${port}`)
       // The library awaits returned booleans. Accept synchronously with the
@@ -374,11 +425,20 @@ export function createSocksProxyServer(
       socket.setNoDelay()
       openSockets.add(socket)
       socket.once('close', () => openSockets.delete(socket))
+      if (options.beginUnauthenticatedAttempt) {
+        refusalRecorders.set(socket, options.beginUnauthenticatedAttempt())
+      }
       if (!options.proxyAuthToken) {
         socksServer._handleConnection(socket)
         return
       }
-      dispatchSocksGreeting(socket, socksServer, noAuthServer, options)
+      dispatchSocksGreeting(
+        socket,
+        socksServer,
+        noAuthServer,
+        options,
+        reportUnauthenticatedRefusal,
+      )
     },
     async close(): Promise<void> {
       for (const socket of openSockets) socket.destroy()
@@ -395,6 +455,10 @@ function dispatchSocksGreeting(
   authenticated: Socks5Server,
   noAuth: Socks5Server | undefined,
   options: SocksProxyServerOptions,
+  reportUnauthenticatedRefusal: (
+    socket: Duplex,
+    info: UnauthenticatedSocksRefusalInfo,
+  ) => void,
 ): void {
   let header: Buffer | undefined
   const timer = setTimeout(() => socket.destroy(), 10_000)
@@ -423,7 +487,11 @@ function dispatchSocksGreeting(
     const pending = socket.read() as Buffer | null
     if (!canAuthenticate && !canUseScopedAuth && !noAuth) {
       if (pending?.length) socket.unshift(pending)
-      refuseUnauthenticated(socket, options).catch(() => socket.destroy())
+      refuseUnauthenticated(
+        socket,
+        options,
+        reportUnauthenticatedRefusal,
+      ).catch(() => socket.destroy())
       return
     }
     // Restore one buffer including any already received request bytes. The
@@ -461,19 +529,30 @@ const SOCKS_METHOD_USERPASS = 0x02
 async function refuseUnauthenticated(
   socket: Socket,
   options: SocksProxyServerOptions,
+  reportUnauthenticatedRefusal: (
+    socket: Duplex,
+    info: UnauthenticatedSocksRefusalInfo,
+  ) => void,
 ): Promise<void> {
   // Select the no-auth method so the client proceeds to its CONNECT request.
   socket.write(Buffer.from([0x05, SOCKS_METHOD_NO_AUTH]))
   const request = await readSocksConnect(socket)
   if (request === undefined) {
+    reportUnauthenticatedRefusal(socket, { reason: 'unauthenticated' })
     socket.destroy()
     return
   }
   const { host, port } = request
   if (!isValidHost(host)) {
+    reportUnauthenticatedRefusal(socket, { reason: 'unauthenticated' })
     socket.end(socksReply(0x02))
     return
   }
+  reportUnauthenticatedRefusal(socket, {
+    destinationHost: host,
+    destinationPort: port,
+    reason: 'unauthenticated',
+  })
   const probe = options.probeUnauthenticated
     ? await options.probeUnauthenticated(port, host)
     : {}

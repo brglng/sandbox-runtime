@@ -13,13 +13,20 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   createDiagnosticLineReader,
   createFilesystemDiagnosticBuffer,
-  type FilesystemDiagnostic,
+  unavailableDiagnosticCapabilities,
   type FilesystemDiagnostics,
+  type InvocationDiagnosticCapabilities,
   type SandboxCommandWithDiagnostics,
+  type SandboxDiagnostic,
 } from './filesystem-diagnostics.js'
 
 export const linuxFilesystemReportFd = 4
 export const linuxFilesystemHelperFd = 5
+
+export interface LinuxDiagnosticsOpenOptions {
+  filesystem?: boolean
+  unixSockets?: boolean
+}
 
 export interface LinuxFilesystemDiagnosticsScope {
   tag: string
@@ -36,19 +43,39 @@ export function createLinuxFilesystemDiagnosticsMonitor(onIdle?: () => void) {
     cancelAll() {
       for (const cancel of active) cancel()
     },
-    open(signal?: AbortSignal): LinuxFilesystemDiagnosticsScope | undefined {
+    open(
+      signal?: AbortSignal,
+      options?: LinuxDiagnosticsOpenOptions,
+    ): LinuxFilesystemDiagnosticsScope | undefined {
       if (signal?.aborted || active.size >= 128) return
       const tag = randomBytes(16).toString('hex')
       const buffer = createFilesystemDiagnosticBuffer()
+      const configuredFs = options?.filesystem ?? true
+      const configuredUnix = options?.unixSockets ?? false
       let stream: Readable | undefined
       let ready = false
+      let fsReady = false
+      let unixReady = false
       let closed = false
       let cancelled = false
       let timer: ReturnType<typeof setTimeout> | undefined
-      let finishPromise: Promise<readonly FilesystemDiagnostic[]> | undefined
+      let finishPromise: Promise<readonly SandboxDiagnostic[]> | undefined
       let resolveFinish:
-        | ((entries: readonly FilesystemDiagnostic[]) => void)
+        | ((entries: readonly SandboxDiagnostic[]) => void)
         | undefined
+
+      function currentCapabilities(): InvocationDiagnosticCapabilities {
+        if (cancelled || (closed && !ready)) {
+          return unavailableDiagnosticCapabilities
+        }
+        const fsActive = ready ? fsReady : configuredFs
+        const unixActive = ready ? unixReady : configuredUnix
+        return Object.freeze({
+          filesystem: fsActive ? 'fuzzy' : 'none',
+          unixSockets: unixActive ? 'fuzzy' : 'none',
+          unauthenticatedSocksProxy: 'none',
+        })
+      }
 
       function release() {
         active.delete(cancel)
@@ -95,9 +122,26 @@ export function createLinuxFilesystemDiagnosticsMonitor(onIdle?: () => void) {
                 try {
                   const record = JSON.parse(line)
                   if (record?.invocation !== tag) return
-                  if (record.ready === true) ready = true
-                  else if (ready && typeof record.path === 'string') {
+                  if (record.ready === true) {
+                    ready = true
+                    fsReady = record.filesystem === true
+                    unixReady = record.unixSockets === true
+                  } else if (
+                    ready &&
+                    unixReady &&
+                    record.unixSocketBlocked === true
+                  ) {
                     buffer.add({
+                      resource: 'unixSockets',
+                      quality: 'possible-blocked-unix-socket',
+                    })
+                  } else if (
+                    ready &&
+                    fsReady &&
+                    typeof record.path === 'string'
+                  ) {
+                    buffer.add({
+                      resource: 'filesystem',
                       path: record.path,
                       access: 'write',
                       quality: 'possible-blocked-write',
@@ -114,6 +158,9 @@ export function createLinuxFilesystemDiagnosticsMonitor(onIdle?: () => void) {
         diagnostics: {
           get availability() {
             return cancelled || (closed && !ready) ? 'unavailable' : 'enabled'
+          },
+          get capabilities() {
+            return currentCapabilities()
           },
           cancel,
           finish() {
@@ -164,7 +211,7 @@ export function snapshotLinuxDiagnosticsHelper(
     // beside the runtime module, independently of the executable's location.
     const manifest = JSON.parse(readFileSync(trustedManifest, 'utf8'))
     if (
-      manifest?.abi !== 'srt-invocation-fs-diagnostics-v1' ||
+      manifest?.abi !== 'srt-invocation-diagnostics-v2' ||
       manifest.arch !== arch ||
       typeof manifest.sha256 !== 'string'
     )

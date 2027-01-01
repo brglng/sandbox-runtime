@@ -36,7 +36,7 @@ run([
 // cannot name into a filter by number for that architecture alone.
 const target = arch === 'x64' ? 'x86_64' : 'aarch64'
 const bpf: Record<string, Buffer> = {}
-for (const rules of ['unix', 'namespaces']) {
+for (const rules of ['unix', 'namespaces', 'vsock-iouring']) {
   const tmp = join(OUT, `${target}.${rules}.bpf`)
   run([gen, tmp, target, rules])
   bpf[rules] = readFileSync(tmp)
@@ -53,6 +53,9 @@ writeFileSync(
     '\n};\n' +
     'static const unsigned char namespace_block_bpf[] = {\n' +
     toCArray(bpf.namespaces) +
+    '\n};\n' +
+    'static const unsigned char vsock_iouring_bpf[] = {\n' +
+    toCArray(bpf['vsock-iouring']) +
     '\n};\n' +
     '#else\n' +
     '#error "these filters were generated for another architecture"\n' +
@@ -88,7 +91,7 @@ buildHelper(diagnosticsHelper, observerFlags, observerLibraries)
 writeFileSync(
   join(OUT, 'filesystem-diagnostics-helper.json'),
   JSON.stringify({
-    abi: 'srt-invocation-fs-diagnostics-v1',
+    abi: 'srt-invocation-diagnostics-v2',
     arch,
     sha256: createHash('sha256')
       .update(readFileSync(diagnosticsHelper))

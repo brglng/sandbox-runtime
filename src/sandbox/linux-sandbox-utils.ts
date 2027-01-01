@@ -97,7 +97,10 @@ export interface LinuxSandboxParams {
   /** Absolute path to the socat binary (default: resolve "socat" via PATH) */
   socatPath?: string
   trustedLauncher?: TrustedLinuxLauncher
-  openFilesystemDiagnostics?: () => string | undefined
+  openFilesystemDiagnostics?: (options: {
+    filesystem: boolean
+    unixSockets: boolean
+  }) => string | undefined
   /** Filesystem unix socket bound by the Linux violation monitor. When set,
    *  the socket is bind-mounted into the sandbox and apply-seccomp is told
    *  (via SRT_OBSERVE_SOCK) to install a USER_NOTIF observation filter and
@@ -3448,10 +3451,17 @@ export async function wrapCommandWithSandboxLinux(
       )
     }
 
-    // ========== FILESYSTEM DIAGNOSTICS (best-effort) ==========
+    // ========== INVOCATION DIAGNOSTICS (best-effort) ==========
+    const diagnosticFilesystem = hasWriteRestrictions
+    const diagnosticUnixSockets = Boolean(applySeccompPrefix)
     const diagnosticTag =
-      trustedLauncher && hasWriteRestrictions && !enableWeakerNestedSandbox
-        ? openFilesystemDiagnostics?.()
+      trustedLauncher &&
+      !enableWeakerNestedSandbox &&
+      (diagnosticFilesystem || diagnosticUnixSockets)
+        ? openFilesystemDiagnostics?.({
+            filesystem: diagnosticFilesystem,
+            unixSockets: diagnosticUnixSockets,
+          })
         : undefined
 
     // ========== VIOLATION OBSERVATION (best-effort) ==========
@@ -3739,6 +3749,11 @@ export async function wrapCommandWithSandboxLinux(
                 ),
               ]
             : []
+        const diagnosticMode = diagnosticUnixSockets
+          ? diagnosticFilesystem
+            ? 'restrict-unix'
+            : 'restrict-unix-only'
+          : 'observe-only'
         bwrapArgs.push(
           '--perms',
           '0500',
@@ -3747,7 +3762,7 @@ export async function wrapCommandWithSandboxLinux(
           helper,
           '--',
           helper,
-          applySeccompPrefix ? 'restrict-unix' : 'observe-only',
+          diagnosticMode,
           diagnosticTag,
           ...bridge,
           '--',

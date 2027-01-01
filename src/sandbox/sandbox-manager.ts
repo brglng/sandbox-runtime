@@ -147,9 +147,15 @@ import {
 } from './linux-filesystem-diagnostics.js'
 import { createMacOSFilesystemDiagnosticsMonitor } from './macos-filesystem-diagnostics.js'
 import {
+  createFilesystemDiagnosticBuffer,
+  unavailableDiagnosticCapabilities,
   unavailableFilesystemDiagnostics,
   type FilesystemDiagnostics,
+  type InvocationDiagnosticCapabilities,
+  type InvocationDiagnostics,
   type SandboxCommandWithDiagnostics,
+  type SandboxDiagnostic,
+  type UnauthenticatedSocksProxyDiagnostic,
 } from './filesystem-diagnostics.js'
 import {
   DEFAULT_SANDBOX_TMPDIR,
@@ -693,6 +699,154 @@ function createManager(
         if (!sessionOwnsCleanup) unregisterCleanup(reset)
       })
     : undefined
+
+  interface SocksDiagnosticsScope {
+    readonly diagnostics: FilesystemDiagnostics
+    record(entry: UnauthenticatedSocksProxyDiagnostic): void
+    markAmbiguous(): void
+    cancel(): void
+  }
+  const activeSocksDiagnosticsScopes = new Set<SocksDiagnosticsScope>()
+  const activeCompositeDiagnostics = new Set<() => void>()
+
+  function openSocksDiagnosticsScope(
+    signal?: AbortSignal,
+  ): SocksDiagnosticsScope | undefined {
+    if (signal?.aborted) return undefined
+    const buffer = createFilesystemDiagnosticBuffer()
+    let ambiguous = false
+    let closed = false
+    let cancelled = false
+    let finishPromise: Promise<readonly SandboxDiagnostic[]> | undefined
+    const empty: readonly SandboxDiagnostic[] = Object.freeze([])
+
+    function close() {
+      if (closed) return
+      closed = true
+      activeSocksDiagnosticsScopes.delete(scope)
+      signal?.removeEventListener('abort', cancel)
+    }
+    function cancel() {
+      if (cancelled) return
+      cancelled = true
+      buffer.clear()
+      close()
+    }
+    const scope: SocksDiagnosticsScope = {
+      record(entry) {
+        if (!closed && !cancelled && !ambiguous) buffer.add(entry)
+      },
+      markAmbiguous() {
+        ambiguous = true
+        buffer.clear()
+      },
+      cancel,
+      diagnostics: {
+        get availability() {
+          return cancelled || ambiguous ? 'unavailable' : 'enabled'
+        },
+        get capabilities(): InvocationDiagnosticCapabilities {
+          if (cancelled || ambiguous) return unavailableDiagnosticCapabilities
+          return Object.freeze({
+            filesystem: 'none',
+            unixSockets: 'none',
+            unauthenticatedSocksProxy: 'exact',
+          })
+        },
+        finish() {
+          if (finishPromise) return finishPromise
+          if (cancelled || ambiguous) {
+            close()
+            finishPromise = Promise.resolve(empty)
+            return finishPromise
+          }
+          close()
+          finishPromise = Promise.resolve(buffer.take())
+          return finishPromise
+        },
+        cancel,
+      },
+    }
+
+    activeSocksDiagnosticsScopes.add(scope)
+    if (activeSocksDiagnosticsScopes.size > 1) {
+      for (const active of activeSocksDiagnosticsScopes) active.markAmbiguous()
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
+    return scope
+  }
+
+  function composeInvocationDiagnostics(
+    osDiagnostics: FilesystemDiagnostics,
+    socksDiagnostics?: FilesystemDiagnostics,
+    signal?: AbortSignal,
+  ): InvocationDiagnostics {
+    if (!socksDiagnostics) return osDiagnostics
+    const empty: readonly SandboxDiagnostic[] = Object.freeze([])
+    let cancelled = false
+    let settled = false
+    let finishPromise: Promise<readonly SandboxDiagnostic[]> | undefined
+
+    function detach() {
+      activeCompositeDiagnostics.delete(cancel)
+      signal?.removeEventListener('abort', cancel)
+    }
+
+    function cancel() {
+      if (cancelled || settled) return
+      cancelled = true
+      detach()
+      osDiagnostics.cancel()
+      socksDiagnostics!.cancel()
+    }
+
+    if (signal?.aborted) {
+      cancel()
+    } else {
+      activeCompositeDiagnostics.add(cancel)
+      signal?.addEventListener('abort', cancel, { once: true })
+    }
+
+    return {
+      get availability() {
+        if (cancelled) return 'unavailable'
+        return osDiagnostics.availability === 'enabled' ||
+          socksDiagnostics.availability === 'enabled'
+          ? 'enabled'
+          : 'unavailable'
+      },
+      get capabilities(): InvocationDiagnosticCapabilities {
+        if (cancelled) return unavailableDiagnosticCapabilities
+        const osCaps = osDiagnostics.capabilities
+        const socksCaps = socksDiagnostics.capabilities
+        return Object.freeze({
+          filesystem: osCaps.filesystem,
+          unixSockets: osCaps.unixSockets,
+          unauthenticatedSocksProxy: socksCaps.unauthenticatedSocksProxy,
+        })
+      },
+      finish() {
+        if (finishPromise) return finishPromise
+        if (cancelled) {
+          settled = true
+          detach()
+          finishPromise = Promise.resolve(empty)
+          return finishPromise
+        }
+        finishPromise = Promise.all([
+          osDiagnostics.finish(),
+          socksDiagnostics.finish(),
+        ]).then(([osEntries, socksEntries]) => {
+          settled = true
+          detach()
+          if (cancelled) return empty
+          return Object.freeze([...osEntries, ...socksEntries])
+        })
+        return finishPromise
+      },
+      cancel,
+    }
+  }
   let resetPromise: Promise<void> | undefined
   let config: SandboxRuntimeConfig | undefined
   /** How many times a configuration has been installed. A wrap tells by this
@@ -1503,6 +1657,28 @@ function createManager(
           `deny socks-tunnel ${host}:${port} (refuseOpaqueTunnels)`,
           encodedCommand,
         )
+      },
+      beginUnauthenticatedAttempt: () => {
+        if (activeSocksDiagnosticsScopes.size !== 1) return undefined
+        const socksPort = getSocksProxyPort()
+        if (socksPort === undefined) return undefined
+        const [scope] = activeSocksDiagnosticsScopes
+        if (!scope || scope.diagnostics.availability !== 'enabled')
+          return undefined
+        return info => {
+          if (!activeSocksDiagnosticsScopes.has(scope)) return
+          scope.record({
+            resource: 'unauthenticatedSocksProxy',
+            endpoint: `127.0.0.1:${socksPort}`,
+            quality: 'proxy-denial',
+            ...(info.destinationHost !== undefined
+              ? { destinationHost: info.destinationHost }
+              : {}),
+            ...(info.destinationPort !== undefined
+              ? { destinationPort: info.destinationPort }
+              : {}),
+          })
+        }
       },
       probeUnauthenticated: async (port, host) => {
         // Explicit deny rules only: an unauthenticated peer must never reach
@@ -3390,16 +3566,49 @@ function createManager(
 
     const gitSafeDirectories = getGitSafeDirectories(customConfig)
 
+    if (diagnosticsRequest) abortSignal?.throwIfAborted()
+    const socksScope =
+      diagnosticsRequest &&
+      !resetPromise &&
+      needsNetworkProxy &&
+      socksProxyServer !== undefined &&
+      getSocksProxyPort() !== undefined &&
+      (config?.network.authorizeUnauthenticatedSocksRequest !== undefined ||
+        !config?.network.allowUnauthenticatedSocksProxy)
+        ? openSocksDiagnosticsScope(abortSignal)
+        : undefined
+    if (socksScope && diagnosticsRequest) {
+      diagnosticsRequest.diagnostics = socksScope.diagnostics
+    }
+
     switch (platform) {
       case 'macos': {
-        if (diagnosticsRequest) abortSignal?.throwIfAborted()
+        const allowUnixSockets = getAllowUnixSockets()
+        const allowUnixSocketPaths = config?.network.allowUnixSocketPaths
+        const allowAllUnixSockets = getAllowAllUnixSockets()
+        const macFsCapability = !fsDisabled ? 'exact' : 'none'
+        const macUnixCapability =
+          needsNetworkRestriction && !allowAllUnixSockets
+            ? allowUnixSockets?.length || allowUnixSocketPaths?.length
+              ? 'exact'
+              : 'fuzzy'
+            : 'none'
         const scope =
-          diagnosticsRequest && !resetPromise && !fsDisabled
-            ? macOSFilesystemDiagnostics.open(abortSignal)
+          diagnosticsRequest &&
+          !resetPromise &&
+          (macFsCapability !== 'none' || macUnixCapability !== 'none')
+            ? macOSFilesystemDiagnostics.open(abortSignal, {
+                filesystem: macFsCapability,
+                unixSockets: macUnixCapability,
+              })
             : undefined
         if (scope && diagnosticsRequest) {
           registerCleanup(reset, resetSession)
-          diagnosticsRequest.diagnostics = scope.diagnostics
+          diagnosticsRequest.diagnostics = composeInvocationDiagnostics(
+            scope.diagnostics,
+            socksScope?.diagnostics,
+            abortSignal,
+          )
         }
 
         // macOS sandbox profile supports glob patterns directly, no ripgrep needed
@@ -3423,9 +3632,9 @@ function createManager(
           setEnvVars: credentialRestrictions.setEnvVars,
           maskedFileBinds: credentialRestrictions.maskedFileBinds,
           degradeToDenyPaths: credentialRestrictions.degradeToDenyPaths,
-          allowUnixSockets: getAllowUnixSockets(),
-          allowUnixSocketPaths: config?.network.allowUnixSocketPaths,
-          allowAllUnixSockets: getAllowAllUnixSockets(),
+          allowUnixSockets,
+          allowUnixSocketPaths,
+          allowAllUnixSockets,
           allowLocalBinding: getAllowLocalBinding(),
           allowLocalPorts: config?.network?.allowLocalPorts,
           allowMachLookup: getAllowMachLookup(),
@@ -3443,7 +3652,11 @@ function createManager(
           binShell,
         })
       }
-      case 'linux':
+      case 'linux': {
+        const linuxAllowAllUnixSockets =
+          filesystemOnly || getAllowAllUnixSockets()
+        const linuxUnixRestricted =
+          needsNetworkRestriction && !linuxAllowAllUnixSockets
         return wrapCommandWithSandboxLinux({
           command,
           commandId,
@@ -3474,7 +3687,7 @@ function createManager(
             !trustedLauncher && getEnableWeakerNestedSandbox(),
           allowNestedUserNamespaces:
             !trustedLauncher && allowNestedUserNamespaces,
-          allowAllUnixSockets: filesystemOnly || getAllowAllUnixSockets(),
+          allowAllUnixSockets: linuxAllowAllUnixSockets,
           binShell,
           gitSafeDirectories: trustedLauncher ? undefined : gitSafeDirectories,
           seccompConfig: getSeccompConfig(),
@@ -3483,15 +3696,22 @@ function createManager(
           observeSocketPath: linuxMonitor?.observeSocketPath,
           trustedLauncher,
           openFilesystemDiagnostics:
-            diagnosticsRequest && !fsDisabled
-              ? () => {
+            diagnosticsRequest && (!fsDisabled || linuxUnixRestricted)
+              ? options => {
                   abortSignal?.throwIfAborted()
                   const writeHelper = trustedLauncher?.writeDiagnosticsHelper
                   if (resetPromise || !writeHelper) return
-                  const scope = linuxFilesystemDiagnostics?.open(abortSignal)
+                  const scope = linuxFilesystemDiagnostics?.open(
+                    abortSignal,
+                    options,
+                  )
                   if (!scope) return
                   registerCleanup(reset, resetSession)
-                  diagnosticsRequest.diagnostics = scope.diagnostics
+                  diagnosticsRequest.diagnostics = composeInvocationDiagnostics(
+                    scope.diagnostics,
+                    socksScope?.diagnostics,
+                    abortSignal,
+                  )
                   diagnosticsRequest.linuxReport = {
                     ...scope.linuxReport,
                     helperFd: linuxFilesystemHelperFd,
@@ -3501,6 +3721,7 @@ function createManager(
                 }
               : undefined,
         })
+      }
 
       case 'windows':
         // Windows wraps to an argv array, not a shell string. Forcing
@@ -4206,6 +4427,9 @@ function createManager(
     sessionOwnsCleanup = false
     macOSFilesystemDiagnostics.cancelAll()
     linuxFilesystemDiagnostics?.cancelAll()
+    for (const scope of [...activeSocksDiagnosticsScopes]) scope.cancel()
+    for (const cancelComposite of [...activeCompositeDiagnostics])
+      cancelComposite()
     // Windows: release this session's sandbox-user ACEs. Best-effort:
     // log anomalies rather than throw, so teardown always completes.
     // Persistent write roots and the denies under them are not released.

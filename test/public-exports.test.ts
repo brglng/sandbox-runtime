@@ -77,6 +77,8 @@ const PUBLIC_VALUE_EXPORTS = [
   'rulesOnHost',
   'stampWindowsAcl',
   'supportsInvocationFilesystemDiagnostics',
+  'supportsInvocationUnauthenticatedSocksDiagnostics',
+  'supportsInvocationUnixSocketDiagnostics',
   'supportsMacOSExactFilesystem',
   'supportsPrivateLinuxWorkloadEnvironment',
   'supportsTrustedLinuxBootstrap',

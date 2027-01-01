@@ -458,7 +458,7 @@ test('snapshotLinuxDiagnosticsHelper transfers the same bytes after the source i
   original.writeUInt16LE(2, 16)
   original.writeUInt16LE(62, 18)
   const sha256 = createHash('sha256').update(original).digest('hex')
-  const build = { arch: 'x64', abi: 'srt-invocation-fs-diagnostics-v1', sha256 }
+  const build = { arch: 'x64', abi: 'srt-invocation-diagnostics-v2', sha256 }
   function snapshot(path: string) {
     return snapshotLinuxDiagnosticsHelper(path, manifest, 'x64')
   }

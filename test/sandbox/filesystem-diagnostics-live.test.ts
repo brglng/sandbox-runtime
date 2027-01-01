@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { isDeepStrictEqual } from 'node:util'
 import { spawn, type ChildProcess } from 'node:child_process'
+import { createServer } from 'node:net'
 import { performance } from 'node:perf_hooks'
 import type { Writable } from 'node:stream'
 import {
@@ -26,12 +27,12 @@ const runtime: typeof Runtime | undefined = enabled
   : undefined
 
 function assertDiagnosticPath(
-  entries: readonly Runtime.FilesystemDiagnostic[] | undefined,
+  entries: readonly Runtime.SandboxDiagnostic[] | undefined,
   path: string,
   quality: Runtime.FilesystemDiagnostic['quality'],
   phase = 'live filesystem diagnostics',
 ) {
-  const expected = { path, access: 'write', quality }
+  const expected = { resource: 'filesystem', path, access: 'write', quality }
   assert.ok(
     entries?.some(entry => isDeepStrictEqual(entry, expected)),
     `${phase}: expected ${JSON.stringify(expected)} in ${JSON.stringify(entries)}`,
@@ -419,7 +420,9 @@ else: raise SystemExit(48)' || exit 48; `
           )
           assert.ok(
             !result.entries!.some(
-              entry => entry.path === join(dirs[1 - index]!, 'target'),
+              entry =>
+                entry.resource === 'filesystem' &&
+                entry.path === join(dirs[1 - index]!, 'target'),
             ),
             `cross-invocation report: ${phase}`,
           )
@@ -554,7 +557,9 @@ for (const network of [false, true]) {
           assertDiagnosticPath(result.entries, path, 'kernel-denial')
           assert.ok(
             !result.entries!.some(
-              entry => entry.path === join(dirs[1 - index]!, 'target'),
+              entry =>
+                entry.resource === 'filesystem' &&
+                entry.path === join(dirs[1 - index]!, 'target'),
             ),
             `cross-invocation report for ${path}`,
           )
@@ -568,3 +573,175 @@ for (const network of [false, true]) {
     },
   )
 }
+
+void test(
+  'live macOS diagnostics report exact/fuzzy unixSockets and exact unauthenticatedSocksProxy',
+  { skip: !enabled || process.platform !== 'darwin', timeout: 20_000 },
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'srt-diag-mac-ext-')))
+    const blockedSock = join(root, 'blocked.sock')
+    const bindDir = join(root, 'bind')
+    mkdirSync(bindDir)
+    const blockedBindSock = join(bindDir, 'listen.sock')
+    const allowedSock = join(root, 'other.sock')
+    const server = createServer()
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(blockedSock, () => resolve())
+    })
+    const filesystem = { allowWrite: [bindDir], denyWrite: [], denyRead: [] }
+
+    try {
+      // 1. Exact unixSockets connect + bind denials + exact unauthenticatedSocksProxy denial
+      const exactManager = runtime!.createSandboxManager()
+      let failed = false
+      try {
+        await within(
+          exactManager.initialize({
+            network: {
+              allowedDomains: ['example.com'],
+              deniedDomains: [],
+              allowUnixSocketPaths: [allowedSock],
+            },
+            filesystem,
+          }),
+          4_000,
+          'exact manager initialization',
+        )
+        const socksPort = exactManager.getSocksProxyPort()!
+        const script = [
+          '/bin/sleep 0.5',
+          "/usr/bin/python3 -B -c 'import socket",
+          's = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)',
+          `try: s.connect(${JSON.stringify(blockedSock)})`,
+          'except OSError: pass',
+          's.close()',
+          'b = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)',
+          `try: b.bind(${JSON.stringify(blockedBindSock)})`,
+          'except OSError: pass',
+          'b.close()',
+          `t = socket.create_connection(("127.0.0.1", ${socksPort}), timeout=2)`,
+          't.sendall(b"\\x05\\x01\\x00")',
+          'if t.recv(2) == b"\\x05\\x00":',
+          '    host = b"example.com"',
+          '    t.sendall(b"\\x05\\x01\\x00\\x03" + bytes([len(host)]) + host + (443).to_bytes(2, "big"))',
+          '    t.recv(10)',
+          "t.close()'",
+          '/bin/sleep 0.5',
+        ].join('\n')
+        const wrapped = await exactManager.wrapWithSandboxDiagnostics(
+          script,
+          '/bin/sh',
+        )
+        assert.deepEqual(wrapped.diagnostics.capabilities, {
+          filesystem: 'exact',
+          unixSockets: 'exact',
+          unauthenticatedSocksProxy: 'exact',
+        })
+        const result = await run(wrapped, root)
+        assert.equal(result.code, 0)
+        assert.ok(
+          result.entries?.some(entry =>
+            isDeepStrictEqual(entry, {
+              resource: 'unixSockets',
+              path: blockedSock,
+              access: 'connect',
+              quality: 'kernel-denial',
+            }),
+          ),
+          `expected exact unixSockets connect denial in ${JSON.stringify(result.entries)}`,
+        )
+        assert.ok(
+          result.entries?.some(entry =>
+            isDeepStrictEqual(entry, {
+              resource: 'unixSockets',
+              path: blockedBindSock,
+              access: 'bind',
+              quality: 'kernel-denial',
+            }),
+          ),
+          `expected exact unixSockets bind denial in ${JSON.stringify(result.entries)}`,
+        )
+        assert.ok(
+          result.entries?.some(entry =>
+            isDeepStrictEqual(entry, {
+              resource: 'unauthenticatedSocksProxy',
+              endpoint: `127.0.0.1:${socksPort}`,
+              quality: 'proxy-denial',
+              destinationHost: 'example.com',
+              destinationPort: 443,
+            }),
+          ),
+          `expected exact unauthenticatedSocksProxy denial in ${JSON.stringify(result.entries)}`,
+        )
+      } catch (error) {
+        failed = true
+        throw error
+      } finally {
+        await resetFixture(() => exactManager.reset(), [], failed)
+      }
+
+      // 2. Empty unixSockets allowlist: emits fuzzy system-socket on macOS 15+ or exact connect denial on older macOS
+      const fuzzyManager = runtime!.createSandboxManager()
+      failed = false
+      try {
+        await within(
+          fuzzyManager.initialize({
+            network: {
+              allowedDomains: ['example.com'],
+              deniedDomains: [],
+            },
+            filesystem,
+          }),
+          4_000,
+          'fuzzy manager initialization',
+        )
+        const script = [
+          '/bin/sleep 0.5',
+          "/usr/bin/python3 -B -c 'import socket",
+          'try:',
+          '    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)',
+          `    s.connect(${JSON.stringify(blockedSock)})`,
+          '    s.close()',
+          "except OSError: pass'",
+          '/bin/sleep 0.5',
+        ].join('\n')
+        const wrapped = await fuzzyManager.wrapWithSandboxDiagnostics(
+          script,
+          '/bin/sh',
+        )
+        assert.deepEqual(wrapped.diagnostics.capabilities, {
+          filesystem: 'exact',
+          unixSockets: 'fuzzy',
+          unauthenticatedSocksProxy: 'exact',
+        })
+        const result = await run(wrapped, root)
+        assert.equal(result.code, 0)
+        assert.ok(
+          result.entries?.some(
+            entry =>
+              isDeepStrictEqual(entry, {
+                resource: 'unixSockets',
+                quality: 'possible-blocked-unix-socket',
+              }) ||
+              isDeepStrictEqual(entry, {
+                resource: 'unixSockets',
+                path: blockedSock,
+                access: 'connect',
+                quality: 'kernel-denial',
+              }),
+          ),
+          `expected unixSockets denial in ${JSON.stringify(result.entries)}`,
+        )
+      } catch (error) {
+        failed = true
+        throw error
+      } finally {
+        await resetFixture(() => fuzzyManager.reset(), [], failed)
+      }
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  },
+)

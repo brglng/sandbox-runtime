@@ -212,7 +212,7 @@ static const struct observe_call *find_observe_call(int nr) {
     return NULL;
 }
 
-static int build_observe_bpf(struct sock_filter *f, int cap) {
+static int build_observe_bpf(struct sock_filter *f, int cap, int trap_af_unix) {
     int n = 0;
 #define EMIT(ins) do { if (n >= cap) return -1; f[n++] = (struct sock_filter)ins; } while (0)
 
@@ -241,16 +241,16 @@ static int build_observe_bpf(struct sock_filter *f, int cap) {
 
     /* Flags-gated syscalls: trap only when args[flags_arg] & OBS_WRITE_MASK.
      * Each gated syscall emits a 4-instruction block; jf of the JEQ chains to
-     * the next block, last chains to ALLOW. After the flags load the
-     * accumulator no longer holds nr, so a non-match must reload nr — handled
-     * by chaining JEQ jf directly past the load. */
+     * the next block, last chains to socket check or ALLOW. After the flags
+     * load the accumulator no longer holds nr, so a non-match must reload nr
+     * — handled by chaining JEQ jf directly past the load. */
     struct { int jeq, jflags; } gated[4];
     int ngated = 0;
     for (int i = 0; i < n_observe_calls; i++) {
         if (observe_calls[i].flags_arg < 0) continue;
         gated[ngated].jeq = n;
         EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
-                      (unsigned)observe_calls[i].nr, 0, 0));         /* jf→next gated / ALLOW */
+                      (unsigned)observe_calls[i].nr, 0, 0));         /* jf→next gated / socket / ALLOW */
         EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                       offsetof(struct seccomp_data, args) +
                       (size_t)observe_calls[i].flags_arg * sizeof(__u64)));
@@ -258,6 +258,18 @@ static int build_observe_bpf(struct sock_filter *f, int cap) {
         gated[ngated].jflags = n;
         EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0));          /* jt→ALLOW jf→NOTIFY */
         ngated++;
+    }
+
+    int j_socket = -1, j_af_unix = -1;
+    if (trap_af_unix) {
+        j_socket = n;
+        EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                      (unsigned)__NR_socket, 0, 0));                 /* jf→ALLOW */
+        EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                      offsetof(struct seccomp_data, args)));
+        j_af_unix = n;
+        EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                      (unsigned)AF_UNIX, 0, 0));                     /* jt→NOTIFY jf→ALLOW */
     }
 
     int allow_at = n;
@@ -271,11 +283,17 @@ static int build_observe_bpf(struct sock_filter *f, int cap) {
     f[j_x32].jt  = TO(j_x32, allow_at);
 #endif
     for (int i = 0; i < ntrap; i++) f[j_trap[i]].jt = TO(j_trap[i], notify_at);
+    int after_gated = trap_af_unix ? j_socket : allow_at;
     for (int i = 0; i < ngated; i++) {
-        int next = (i + 1 < ngated) ? gated[i + 1].jeq : allow_at;
+        int next = (i + 1 < ngated) ? gated[i + 1].jeq : after_gated;
         f[gated[i].jeq].jf    = TO(gated[i].jeq, next);
         f[gated[i].jflags].jt = TO(gated[i].jflags, allow_at);
         f[gated[i].jflags].jf = TO(gated[i].jflags, notify_at);
+    }
+    if (trap_af_unix) {
+        f[j_socket].jf  = TO(j_socket, allow_at);
+        f[j_af_unix].jt = TO(j_af_unix, notify_at);
+        f[j_af_unix].jf = TO(j_af_unix, allow_at);
     }
 #undef TO
 #undef EMIT
@@ -326,7 +344,7 @@ static int recv_fd(int sock) {
 }
 
 /* Create a listener without running any workload or transferring the fd. */
-static int create_observe_listener(void) {
+static int create_observe_listener(int trap_af_unix) {
     /* The supervisor replies with SECCOMP_USER_NOTIF_FLAG_CONTINUE, which
      * kernels older than 5.5 reject with EINVAL *without* completing the
      * notification — the trapped syscall would block forever. CONTINUE is
@@ -338,8 +356,8 @@ static int create_observe_listener(void) {
                   SECCOMP_FILTER_FLAG_TSYNC_ESRCH, NULL) == -1 &&
           errno == EFAULT)) return -1;
 
-    struct sock_filter filt[80];
-    int len = build_observe_bpf(filt, (int)(sizeof(filt)/sizeof(filt[0])));
+    struct sock_filter filt[128];
+    int len = build_observe_bpf(filt, (int)(sizeof(filt)/sizeof(filt[0])), trap_af_unix);
     if (len < 0) return -1;
     struct sock_fprog prog = { .len = (unsigned short)len, .filter = filt };
     return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
@@ -350,7 +368,7 @@ static int create_observe_listener(void) {
 /* Legacy monitor: hand the listener to the existing outer stub. */
 static void install_observe_filter(int sp_fd) {
     if (sp_fd < 0) return;
-    int nfd = create_observe_listener();
+    int nfd = create_observe_listener(0);
     if (nfd < 0) {
         (void)!write(sp_fd, "E", 1);
         close(sp_fd);
@@ -536,7 +554,8 @@ static int prepare_responder(struct observe_responder *r) {
 
 static int supervise(pid_t child, int notify_fd, int out_sock,
                       const char *enc, int host_proc_fd, const char *tag,
-                      struct observe_responder *r) {
+                      struct observe_responder *r,
+                      int emit_fs, int trap_af_unix) {
     struct seccomp_notif *req = r->req;
     struct seccomp_notif_resp *resp = r->resp;
     char *pbuf = r->pbuf;
@@ -551,11 +570,13 @@ static int supervise(pid_t child, int notify_fd, int out_sock,
     nfds_t nfds = pidfd >= 0 ? 2 : 1;
     int tmo = pidfd >= 0 ? -1 : 200;
     int result = 0;
+    int unix_socket_reported = 0;
 
     if (tag) {
-        char ready[80];
+        char ready[160];
         int n = snprintf(ready, sizeof(ready),
-                         "{\"invocation\":\"%s\",\"ready\":true}\n", tag);
+                         "{\"invocation\":\"%s\",\"ready\":true,\"filesystem\":%s,\"unixSockets\":%s}\n",
+                         tag, emit_fs ? "true" : "false", trap_af_unix ? "true" : "false");
         (void)!send(out_sock, ready, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
     }
     for (;;) {
@@ -573,13 +594,41 @@ static int supervise(pid_t child, int notify_fd, int out_sock,
         if (pfds[0].revents & POLLIN) {
             memset(req, 0, r->sizes.seccomp_notif);
             if (ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_RECV, req) == 0) {
+                if (trap_af_unix && req->data.nr == __NR_socket &&
+                    (uint32_t)req->data.args[0] == AF_UNIX) {
+                    memset(resp, 0, r->sizes.seccomp_notif_resp);
+                    resp->id = req->id;
+                    resp->val = 0;
+                    resp->error = -EPERM;
+                    resp->flags = 0;
+                    int sent;
+                    do { sent = ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_SEND, resp); }
+                    while (sent < 0 && errno == EINTR);
+                    if (tag && sent < 0) {
+                        if (errno == ENOENT) continue;
+                        result = -1;
+                        break;
+                    }
+                    if (tag && !unix_socket_reported && out_sock >= 0) {
+                        unix_socket_reported = 1;
+                        char ubuf[128];
+                        int un = snprintf(ubuf, sizeof(ubuf),
+                                          "{\"invocation\":\"%s\",\"unixSocketBlocked\":true}\n",
+                                          tag);
+                        if (un > 0) {
+                            (void)!send(out_sock, ubuf, (size_t)un,
+                                        MSG_DONTWAIT | MSG_NOSIGNAL);
+                        }
+                    }
+                    continue;
+                }
                 const struct observe_call *oc = find_observe_call(req->data.nr);
                 /* Capture while the caller is frozen (its memory, cwd and
                  * dirfds are stable), but EMIT only after the reply: the
                  * workload's pause must contain no work besides this
                  * capture — never a pipe write. */
                 size_t flen[2] = { 0, 0 };
-                if (oc && out_sock >= 0 &&
+                if (emit_fs && oc && out_sock >= 0 &&
                     ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &req->id) == 0) {
                     int idxs[2]   = { oc->path_arg,  oc->path2_arg  };
                     int dirfds[2] = { oc->dirfd_arg, oc->dirfd2_arg };
@@ -839,7 +888,8 @@ static int inherited_seccomp_is_clean(void) {
  * candidate has not restored the workload environment or run any user code
  * before ACK; on failure it exits and is reaped before fallback. */
 static void observe_workload(char **argv, const struct sock_fprog *unix_filter,
-                             int report_fd, const char *tag) {
+                             int report_fd, const char *tag,
+                             int emit_fs, int trap_af_unix) {
     if (report_fd < 0) return;
     /* In this single-threaded bootstrap 0 attests no inherited policy.
      * Never layer a competing USER_NOTIF observer on any existing filter. */
@@ -864,7 +914,7 @@ static void observe_workload(char **argv, const struct sock_fprog *unix_filter,
         close(sp[0]);
         int notify_fd = -1;
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0)
-            notify_fd = create_observe_listener();
+            notify_fd = create_observe_listener(trap_af_unix);
         char ack;
         ssize_t n;
         if (notify_fd < 0 || send_fd(sp[1], notify_fd) < 0) _exit(125);
@@ -888,7 +938,8 @@ static void observe_workload(char **argv, const struct sock_fprog *unix_filter,
     close(sp[0]);
     sp[0] = -1;
     if (sent == 1) {
-        int observed = supervise(child, notify_fd, report_fd, NULL, proc_fd, tag, &responder);
+        int observed = supervise(child, notify_fd, report_fd, NULL, proc_fd,
+                                 tag, &responder, emit_fs, trap_af_unix);
         if (observed < 0) {
             /* No replay after commit. bwrap owns teardown of the sandbox's
              * PID namespace; never wait while holding an unserviced listener. */
@@ -954,9 +1005,14 @@ int main(int argc, char *argv[]) {
      * environment opt-in, and no report fd or tag is inherited by the workload. */
     if (argc < 5 || strlen(argv[2]) != 32 ||
         strspn(argv[2], "0123456789abcdef") != 32 ||
-        (strcmp(argv[1], "restrict-unix") && strcmp(argv[1], "observe-only")))
+        (strcmp(argv[1], "restrict-unix") &&
+         strcmp(argv[1], "observe-only") &&
+         strcmp(argv[1], "restrict-unix-only")))
         return 1;
-    int restrict_unix = !strcmp(argv[1], "restrict-unix");
+    int restrict_unix = !strcmp(argv[1], "restrict-unix") ||
+                        !strcmp(argv[1], "restrict-unix-only");
+    int emit_fs = !strcmp(argv[1], "restrict-unix") ||
+                  !strcmp(argv[1], "observe-only");
     int separator = 3;
     if (restrict_unix && argc >= 8 && !strcmp(argv[3], "--bridge")) separator = 6;
     if (strcmp(argv[separator], "--")) return 1;
@@ -1001,8 +1057,14 @@ int main(int argc, char *argv[]) {
     };
 
 #ifdef SRT_INVOCATION_FS_DIAGNOSTICS
+    _Static_assert(sizeof(vsock_iouring_bpf) % sizeof(struct sock_filter) == 0,
+                   "BPF filter size must be a multiple of sock_filter");
+    struct sock_fprog vsock_iouring_prog = {
+        .len = (unsigned short)(sizeof(vsock_iouring_bpf) / sizeof(struct sock_filter)),
+        .filter = (struct sock_filter *)vsock_iouring_bpf,
+    };
     if (!restrict_unix) {
-        observe_workload(command_argv, NULL, report_fd, diagnostics_tag);
+        observe_workload(command_argv, NULL, report_fd, diagnostics_tag, emit_fs, 0);
         exec_workload(command_argv, NULL);
     }
 #else
@@ -1138,7 +1200,7 @@ int main(int argc, char *argv[]) {
                 }
                 if (prepare_responder(&responder) == 0)
                     supervise(child, notify_fd, out, encoded_cmd, host_proc_fd,
-                              NULL, &responder);
+                              NULL, &responder, 1, 0);
                 if (out >= 0) close(out);
                 close(notify_fd);
             }
@@ -1237,7 +1299,8 @@ int main(int argc, char *argv[]) {
     }
 
 #ifdef SRT_INVOCATION_FS_DIAGNOSTICS
-    observe_workload(command_argv, &prog, report_fd, diagnostics_tag);
+    observe_workload(command_argv, &vsock_iouring_prog, report_fd,
+                     diagnostics_tag, emit_fs, 1);
 #endif
 
     /* Fork the real workload so PID 1 can stay as a non-dumpable reaper. */
