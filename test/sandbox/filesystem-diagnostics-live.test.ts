@@ -426,6 +426,39 @@ else: raise SystemExit(48)' || exit 48; `
             ),
             `cross-invocation report: ${phase}`,
           )
+          if (network) {
+            assert.ok(
+              result.entries!.some(
+                entry =>
+                  entry.resource === 'unixSockets' &&
+                  entry.quality === 'possible-blocked-unix-socket',
+              ),
+              `expected Linux fuzzy unixSockets denial: ${phase}`,
+            )
+          } else {
+            assert.ok(
+              !result.entries!.some(entry => entry.resource === 'unixSockets'),
+              `unexpected unixSockets denial in filesystem-only mode: ${phase}`,
+            )
+          }
+        }
+        const assertOsDiagnosticsUnavailable = (diagnostics: {
+          readonly availability: string
+          readonly capabilities: {
+            filesystem: string
+            unixSockets: string
+            unauthenticatedSocksProxy: string
+          }
+        }) => {
+          assert.deepEqual(diagnostics.capabilities, {
+            filesystem: 'none',
+            unixSockets: 'none',
+            unauthenticatedSocksProxy: network ? 'exact' : 'none',
+          })
+          assert.equal(
+            diagnostics.availability,
+            network ? 'enabled' : 'unavailable',
+          )
         }
         const disconnected = await wrap(`/bin/sleep 0.5; ${command}`)
         wrappedCount++
@@ -441,7 +474,7 @@ else: raise SystemExit(48)' || exit 48; `
         })
         assert.equal(withoutReport.code, 31)
         assert.deepEqual(withoutReport.entries, [])
-        assert.equal(missing.diagnostics.availability, 'unavailable')
+        assertOsDiagnosticsUnavailable(missing.diagnostics)
         const inherited = await wrap(command)
         wrappedCount++
         const underSeccomp = await run(inherited, dirs[0]!, launch, {
@@ -449,7 +482,7 @@ else: raise SystemExit(48)' || exit 48; `
         })
         assert.equal(underSeccomp.code, 31)
         assert.deepEqual(underSeccomp.entries, [])
-        assert.equal(inherited.diagnostics.availability, 'unavailable')
+        assertOsDiagnosticsUnavailable(inherited.diagnostics)
 
         if (process.env.SRT_VERIFY_LINUX_OBSERVER_READINESS_FAILURE === '1') {
           for (const fault of ['reject', 'deadline'] as const) {
@@ -477,7 +510,7 @@ else: raise SystemExit(48)' || exit 48; `
               'fixture completed before watchdog',
             )
             assert.deepEqual(fallback.entries, [])
-            assert.equal(failedProbe.diagnostics.availability, 'unavailable')
+            assertOsDiagnosticsUnavailable(failedProbe.diagnostics)
             assert.equal(readFileSync(marker, 'utf8'), 'once\n')
           }
 
